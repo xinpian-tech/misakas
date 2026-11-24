@@ -3,7 +3,7 @@
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 type Navigation = () => {
   direction: number;
-  promptOrigin?: HTMLElement;
+  promptOrigin?: DOMRect;
   apply: () => void;
 } | null;
 let busy = false;
@@ -91,7 +91,8 @@ function mount(track: HTMLElement, direction: number) {
   return run;
 }
 
-async function deliverPrompt(origin: DOMRect, sliding: boolean) {
+async function animateDelivery(origin: DOMRect, sliding: boolean) {
+  if (reduced.matches) return;
   const prompt = document.getElementById("prompt")!;
   if (prompt.hidden) return;
   const target = prompt.getBoundingClientRect();
@@ -160,6 +161,18 @@ async function deliverPrompt(origin: DOMRect, sliding: boolean) {
   }
 }
 
+// A submission must run synchronously, even while a navigation animation is busy.
+export function transitionSubmission(
+  apply: () => void,
+  promptOrigin?: DOMRect,
+) {
+  if (busy || reduced.matches) {
+    apply();
+    return;
+  }
+  void navigate(() => ({ direction: 1, promptOrigin, apply }));
+}
+
 export async function navigate(request: Navigation) {
   latest = request;
   if (busy) return;
@@ -174,14 +187,15 @@ export async function navigate(request: Navigation) {
         step.apply();
         continue;
       }
-      const origin = step.promptOrigin?.getBoundingClientRect();
       const slide = document.getElementById("historyDeck")!.hidden
         ? null
         : mount(document.getElementById("turnTrack")!, step.direction);
       try {
         step.apply();
       } finally {
-        const delivery = origin && deliverPrompt(origin, Boolean(slide));
+        const delivery =
+          step.promptOrigin &&
+          animateDelivery(step.promptOrigin, Boolean(slide));
         await Promise.all([delivery, slide?.()]);
       }
     }

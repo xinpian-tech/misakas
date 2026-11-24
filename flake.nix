@@ -16,7 +16,7 @@
         in {
           default = pkgs.mkShell {
             MISAKAS_MARKDOWN_IT = "${markdownIt}";
-            packages = with pkgs; [ cargo rustc rustfmt typescript codex bubblewrap ];
+            packages = with pkgs; [ cargo rustc rustfmt typescript codex bubblewrap postgresql_16 ];
           };
         });
     };

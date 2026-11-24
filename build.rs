@@ -1,4 +1,6 @@
 fn main() {
+    println!("cargo:rerun-if-changed=web/markdown.ts");
+    println!("cargo:rerun-if-changed=web/connection.ts");
     println!("cargo:rerun-if-changed=web/app.ts");
     println!("cargo:rerun-if-changed=web/motion.ts");
     println!("cargo:rerun-if-changed=web/tsconfig.json");

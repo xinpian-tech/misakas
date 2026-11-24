@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde::Serialize;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Clone, Serialize)]
@@ -16,6 +17,7 @@ pub struct Message {
 #[derive(Clone)]
 pub struct GeneratedImage {
     pub path: Option<std::path::PathBuf>,
+    pub extra_root: Option<std::path::PathBuf>,
     pub bytes: Option<axum::body::Bytes>,
 }
 
@@ -57,6 +59,7 @@ pub struct Conversation {
     pub status: Status,
     pub messages: Vec<Message>,
     pub activities: Vec<Activity>,
+    pub activity_version: u64,
     pub turn_started_at: std::collections::BTreeMap<String, i64>,
     pub models: Vec<Model>,
     pub model: String,
@@ -70,6 +73,15 @@ pub enum Status {
     Ready,
     Working,
     Offline,
+}
+
+pub const IMAGE_LIMIT: usize = 16 * 1024 * 1024;
+pub const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Branch {
+    pub source: std::path::PathBuf,
+    pub through: String,
 }
 
 pub struct Prompt {
@@ -91,11 +103,38 @@ pub trait ChatAdapter: Send + 'static {
 
 #[derive(Clone)]
 pub struct Chat {
+    snapshots: Arc<OnceLock<watch::Receiver<Arc<str>>>>,
     pub prompts: mpsc::Sender<Prompt>,
     pub view: watch::Receiver<Conversation>,
 }
 
 impl Chat {
+    /// Serialize at most one full snapshot per interval, shared by all SSE subscribers.
+    pub fn snapshots(&self) -> watch::Receiver<Arc<str>> {
+        self.snapshots
+            .get_or_init(|| {
+                let mut view = self.view.clone();
+                let serialize = |state: &Conversation| {
+                    Arc::<str>::from(
+                        serde_json::to_string(state).expect("serializable conversation"),
+                    )
+                };
+                let (tx, rx) = watch::channel(serialize(&view.borrow_and_update()));
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => break,
+                            changed = view.changed() => if changed.is_err() { break; }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        tx.send_replace(serialize(&view.borrow_and_update()));
+                    }
+                });
+                rx
+            })
+            .clone()
+    }
+
     pub fn start(adapter: impl ChatAdapter) -> Self {
         let (prompts, rx) = mpsc::channel(8);
         let (tx, view) = watch::channel(Conversation {
@@ -105,6 +144,7 @@ impl Chat {
             status: Status::Connecting,
             messages: vec![],
             activities: vec![],
+            activity_version: 0,
             turn_started_at: Default::default(),
             models: vec![],
             model: String::new(),
@@ -122,6 +162,10 @@ impl Chat {
                 );
             });
         });
-        Self { prompts, view }
+        Self {
+            prompts,
+            view,
+            snapshots: Default::default(),
+        }
     }
 }

@@ -1,4 +1,11 @@
-import { navigate } from "./motion.js";
+import { SessionConnection, type Submission } from "./connection.js";
+import {
+  renderMarkdown,
+  generatedImageUrl,
+  bubbleSource,
+  type Attachments,
+} from "./markdown.js";
+import { navigate, transitionSubmission } from "./motion.js";
 type Message = {
   order: number;
   turn: string;
@@ -28,6 +35,7 @@ type View = {
   models: { id: string; name: string }[];
   messages: Message[];
   activities: Activity[];
+  activity_version: number;
   turn_started_at: Record<string, number>;
   error: string | null;
 };
@@ -43,11 +51,14 @@ let sessions: Summary[] = [],
   view: View | null = null,
   selected: string | null = null;
 let clientErrors: Message[] = [],
-  disconnected = false,
-  submitting = false;
+  disconnected = false;
+const connection = new SessionConnection();
+let attachments: Attachments = { session: 0, paths: new Map() };
+let attachmentVersion = -1;
+let toolLogKey = "";
 const revision = el<HTMLTextAreaElement>("revision");
 let editTurn: string | null = null;
-let waiting: { text: string; previous: string[] } | null = null;
+
 let currentTurn = "";
 let toolSession = 0;
 const promptBox = el("prompt"),
@@ -77,93 +88,6 @@ function newButton(label: string, action: () => void) {
   b.onclick = action;
   return b;
 }
-declare function markdownit(options: { html: boolean; linkify: boolean }): {
-  render(source: string): string;
-};
-const markdown = markdownit({ html: false, linkify: true });
-const bubbleSource = new WeakMap<Element, string>();
-function generatedImageUrl(item: string) {
-  return (
-    "/api/generated-image?" +
-    new URLSearchParams({ session: String(session), item })
-  );
-}
-function generatedItemForPath(href: string) {
-  if (!href.startsWith("/")) return;
-  try {
-    const path = decodeURIComponent(href);
-    return view?.activities.find(
-      (a) => a.title === "Generate image" && a.output === path,
-    )?.id;
-  } catch {
-    return;
-  }
-}
-function renderMarkdown(node: Element, source: string) {
-  if (bubbleSource.get(node) === source) return;
-  const template = document.createElement("template");
-  template.innerHTML = markdown.render(source);
-  for (const link of Array.from(
-    template.content.querySelectorAll<HTMLAnchorElement>("a[href]"),
-  )) {
-    const href = link.getAttribute("href")!;
-    const item = generatedItemForPath(href);
-    if (item) {
-      link.href = generatedImageUrl(item);
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      continue;
-    }
-    let url: URL;
-    try {
-      url = new URL(href, document.baseURI);
-    } catch {
-      continue;
-    }
-    if (
-      link.parentElement?.tagName === "P" &&
-      link.parentElement.textContent?.trim() === link.textContent?.trim() &&
-      link.childNodes.length === 1 &&
-      link.firstChild?.nodeType === Node.TEXT_NODE &&
-      /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(url.pathname) &&
-      ["http:", "https:"].includes(url.protocol)
-    ) {
-      const img = document.createElement("img");
-      img.alt = link.textContent || "Image";
-      img.setAttribute("src", href);
-      link.replaceChildren(img);
-    }
-    if (
-      ["http:", "https:"].includes(url.protocol) &&
-      url.origin !== location.origin
-    ) {
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-    }
-  }
-  for (const img of Array.from(
-    template.content.querySelectorAll<HTMLImageElement>("img[src]"),
-  )) {
-    const src = img.getAttribute("src")!;
-    const item = generatedItemForPath(src);
-    if (item) {
-      img.src = generatedImageUrl(item);
-      continue;
-    }
-    if (!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
-      try {
-        const path = decodeURIComponent(src.split(/[?#]/)[0]);
-        img.src = "/api/images?" + new URLSearchParams({ path });
-        const link = img.closest("a");
-        if (link?.getAttribute("href") === src) link.href = img.src;
-      } catch {
-        /* Keep malformed URLs as written. */
-      }
-    }
-  }
-  node.replaceChildren(template.content);
-  bubbleSource.set(node, source);
-}
 function bubble(msg: Message) {
   const node = document.createElement(msg.role === "assistant" ? "div" : "p");
   node.className = "bubble " + msg.role;
@@ -176,11 +100,11 @@ function fillBubble(node: Element, msg: Message) {
   if (msg.role === "image" && msg.id) {
     const img = document.createElement("img");
     img.alt = msg.text;
-    img.src = generatedImageUrl(msg.id);
+    img.src = generatedImageUrl(session, msg.id);
     node.replaceChildren(img);
     return;
   }
-  if (msg.role === "assistant") renderMarkdown(node, msg.text);
+  if (msg.role === "assistant") renderMarkdown(node, msg.text, attachments);
   else node.textContent = msg.text;
   bubbleSource.set(node, msg.text);
 }
@@ -268,7 +192,7 @@ function renderPreview(
   button.title = `Open turn ${index + 1}`;
   button.setAttribute("aria-label", button.title);
   const contents = msgs.filter((m) => m.turn === id),
-    key = JSON.stringify([session, contents]);
+    key = JSON.stringify([session, attachmentVersion, contents]);
   if (previewCache.get(button) === key) return;
   previewCache.set(button, key);
   const cards = document.createElement("div"),
@@ -283,7 +207,11 @@ function renderPreview(
   link.className = "card-link";
   prompt.className = "turn-prompt";
   prompt.classList.add("markdown");
-  renderMarkdown(prompt, contents.find((m) => m.role === "user")?.text || "");
+  renderMarkdown(
+    prompt,
+    contents.find((m) => m.role === "user")?.text || "",
+    attachments,
+  );
   cards.append(reply, link, prompt);
   slot.replaceChildren(cards);
 }
@@ -293,7 +221,7 @@ previousPreview.onclick = () => goTo(turns.indexOf(currentTurn) - 1);
 nextPreview.onclick = () => goTo(turns.indexOf(currentTurn) + 1);
 function goTo(i: number) {
   if (i < 0 || i >= turns.length) return;
-  if (submitting) return;
+  if (connection.state(session).sending) return;
   const id = turns[i],
     owner = session;
   void navigate(() => {
@@ -301,7 +229,7 @@ function goTo(i: number) {
       session !== owner ||
       id === currentTurn ||
       !turns.includes(id) ||
-      submitting
+      connection.state(session).sending
     )
       return null;
     return {
@@ -317,7 +245,14 @@ function goTo(i: number) {
 }
 const sendButton = el<HTMLButtonElement>("sendPrompt");
 function ready() {
-  return !submitting && !waiting && !disconnected && view?.status === "ready";
+  const { sending, waiting } = connection.state(session);
+  return (
+    !sending &&
+    !connection.receipt(session) &&
+    !waiting &&
+    !disconnected &&
+    view?.status === "ready"
+  );
 }
 function sizeInput() {
   draft.style.height = "auto";
@@ -389,6 +324,12 @@ function renderUsage() {
     : "Account limits unavailable";
 }
 function render() {
+  const state = connection.state(session);
+  const waiting = state.waiting;
+  const saved = connection.receipt(session);
+  el("recoverSend").hidden = !saved || !!state.sending;
+  el("dismissSend").hidden = el("recoverSend").hidden;
+  el("inspectSend").hidden = !saved || !state.inspect;
   const msgs = [...(view?.messages || []), ...clientErrors];
   if (
     view?.error &&
@@ -415,15 +356,16 @@ function render() {
         m.text.trim() === waiting!.text.trim(),
     )
   )
-    waiting = null;
-  if (waiting) turns.push("pending");
+    state.waiting = null;
+  if (state.waiting) turns.push("pending");
   const current =
     selected && turns.includes(selected) ? selected : turns.at(-1) || "";
   currentTurn = current;
   const userMessage = msgs.find((m) => m.role === "user" && m.turn === current);
   const display = current === "pending" ? waiting?.text : userMessage?.text;
   promptBox.hidden = display === undefined || editTurn === current;
-  if (display !== undefined) renderMarkdown(el("promptContent"), display);
+  if (display !== undefined)
+    renderMarkdown(el("promptContent"), display, attachments);
   editPromptButton.disabled = !ready();
   el("editPrompt").hidden = !editTurn || editTurn !== current;
   el<HTMLButtonElement>("saveEdit").disabled =
@@ -453,7 +395,10 @@ function render() {
       old.className === "bubble " + entry.role &&
       (old.getAttribute("data-item") ?? null) === (entry.id ?? null)
     ) {
-      if (entry.role !== "image" && bubbleSource.get(old) !== entry.text)
+      if (
+        entry.role === "assistant" ||
+        (entry.role !== "image" && bubbleSource.get(old) !== entry.text)
+      )
         fillBubble(old, entry);
       return;
     }
@@ -487,7 +432,17 @@ function render() {
   renderUsage();
   renderPager(current);
   renderSessions();
-  renderToolLog();
+  const logKey = JSON.stringify([
+    session,
+    current,
+    turns,
+    view?.activity_version,
+    view?.turn_started_at,
+  ]);
+  if (toolLogKey !== logKey) {
+    toolLogKey = logKey;
+    renderToolLog();
+  }
 }
 const localTime = new Intl.DateTimeFormat(undefined, {
   hour: "2-digit",
@@ -640,33 +595,42 @@ function openChat(id: number) {
 
   if (id === session && stream) return;
 
-  stream?.close();
+  attachmentVersion = -1;
+  attachments = { session: id, paths: new Map() };
   session = id;
   localStorage.setItem("misakas.session", String(id));
   draft.value = sessionStorage.getItem(preference("draft")) || "";
   sizeInput();
   editTurn = null;
-  waiting = null;
   view = null;
   selected = null;
-  submitting = false;
   clientErrors = [];
   disconnected = false;
   render();
-  const source = new EventSource("/api/events?session=" + id);
-  stream = source;
-  source.onmessage = ({ data }) => {
-    if (stream !== source) return;
-    view = JSON.parse(data);
-    disconnected = false;
-    render();
-  };
-  source.onerror = () => {
-    if (stream === source) {
+  stream = connection.open(
+    id,
+    (data) => {
+      const next: View = JSON.parse(data);
+      if (attachmentVersion !== next.activity_version) {
+        attachmentVersion = next.activity_version;
+        attachments = {
+          session: id,
+          paths: new Map(
+            next.activities
+              .filter((a) => a.title === "Generate image" && a.output)
+              .map((a) => [a.output, a.id]),
+          ),
+        };
+      }
+      view = next;
+      disconnected = false;
+      render();
+    },
+    () => {
       disconnected = true;
       render();
-    }
-  };
+    },
+  );
 }
 el("newChat").onclick = async () => {
   try {
@@ -712,75 +676,107 @@ function submitPrompt(isRevision = false) {
     render();
     return;
   }
-  void navigate(() => {
-    if (id !== session || !ready()) return null;
-    return {
-      direction: 1,
-      promptOrigin: turn ? undefined : draft,
-      apply: () => {
-        void send(id, text, turn);
-      },
-    };
-  });
+  const submission = {
+    request_id: crypto.randomUUID(),
+    text,
+    model: chosenModel() || null,
+    edit_turn: turn,
+  };
+  connection.remember(id, submission);
+  const origin = turn ? undefined : draft.getBoundingClientRect();
+  transitionSubmission(() => {
+    void send(id, submission);
+  }, origin);
 }
-async function send(id: number, text: string, turn: string | null) {
-  submitting = true;
-  editTurn = null;
+
+async function send(id: number, submission: Submission, recovering = false) {
+  const owner = stream;
+  const state = connection.state(id);
+  if (state.sending) return;
+  const { text, edit_turn: turn } = submission;
+  state.sending = submission;
+  state.waiting = recovering ? null : { text, previous: [...turns] };
   selected = null;
-  waiting = { text, previous: [...turns] };
-  if (!turn) {
+  editTurn = null;
+  if (!turn && draft.value === text) {
     draft.value = "";
     sessionStorage.removeItem(preference("draft"));
     sizeInput();
   }
-  el("messages").scrollTop = 0;
   render();
   try {
-    const r = await fetch("/api/messages?session=" + id, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text,
-        model: chosenModel() || null,
-        edit_turn: turn,
-      }),
-    });
-    if (!r.ok) throw Error(await r.text());
-    const destination = Number(r.headers.get("x-session-id")) || id;
-    if (id === session && destination !== id) {
-      openChat(destination);
-      waiting = { text, previous: [] };
-      render();
+    const response = await connection.post(id, submission);
+    const destination = Number(response.headers.get("x-session-id")) || id;
+    if (!response.ok) {
+      const detail = await response.text();
+      if (
+        response.headers.has("x-submission-status") &&
+        stream === owner &&
+        destination !== id
+      ) {
+        state.inspect = destination;
+      }
+      if (response.headers.has("x-submission-status") || response.status >= 500)
+        throw Error(
+          detail + " Use Check submission to recover the original request.",
+        );
+      connection.remember(id, null);
+      throw Error(detail);
+    }
+    connection.remember(id, null);
+    state.inspect = null;
+    state.failedRevision = null;
+    if (destination !== id) {
+      state.waiting = null;
       void loadSessions().catch(() => {});
+      if (stream === owner) openChat(destination);
     }
   } catch (e) {
-    if (id === session) {
-      waiting = null;
-      selected = turn;
-      editTurn = turn;
-      if (turn) {
-        revision.value = text;
-      } else if (!draft.value) {
+    state.waiting = null;
+    if (turn) state.failedRevision = { turn, text };
+    if (!turn && !sessionStorage.getItem("misakas." + id + ".draft")) {
+      sessionStorage.setItem("misakas." + id + ".draft", text);
+      if (stream === owner && !draft.value) {
         draft.value = text;
-        sessionStorage.setItem(preference("draft"), text);
         sizeInput();
       }
+    }
+    if (stream === owner) {
+      if (turn) {
+        selected = turn;
+        editTurn = turn;
+        revision.value = text;
+      }
       showError(e instanceof Error ? e.message : String(e));
-    } else if (!turn && !sessionStorage.getItem("misakas." + id + ".draft")) {
-      sessionStorage.setItem("misakas." + id + ".draft", text);
     }
   } finally {
-    if (id === session) {
-      submitting = false;
-      render();
-    }
+    if (state.sending === submission) state.sending = null;
+    if (id === session) render();
   }
 }
+
+el("recoverSend").onclick = () => {
+  const saved = connection.receipt(session);
+  if (saved) void send(session, saved, true);
+};
+el("inspectSend").onclick = () => {
+  const id = connection.state(session).inspect;
+  if (id) openChat(id);
+};
+el("dismissSend").onclick = () => {
+  connection.remember(session, null);
+  render();
+};
 promptBox.onclick = (event) => {
   if (event.target instanceof Element && event.target.closest("a")) return;
   if (!ready()) return;
   editTurn = currentTurn;
-  revision.value = bubbleSource.get(el("promptContent")) || "";
+  const failed = connection.state(session).failedRevision;
+  revision.value =
+    failed?.turn === currentTurn
+      ? failed.text
+      : bubbleSource.get(el("promptContent")) || "";
+  connection.state(session).failedRevision = null;
   render();
   revision.focus();
 };

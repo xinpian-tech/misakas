@@ -1,6 +1,8 @@
 mod chat;
 mod codex;
+mod postgres;
 mod sessions;
+mod submission;
 
 use anyhow::Result;
 use axum::{
@@ -14,20 +16,26 @@ use axum::{
     },
     routing::{get, post},
 };
-use chat::Prompt;
 use serde::Deserialize;
 use sessions::{Sessions, Summary};
-use std::{convert::Infallible, path::PathBuf};
-use tokio::sync::oneshot;
+use std::{convert::Infallible, net::SocketAddr, path::PathBuf};
+use tokio::io::AsyncReadExt;
 use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
 
-async fn local_only(request: Request, next: Next) -> Response {
+async fn local_only(State(addr): State<SocketAddr>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    if !(host == "localhost:8787" || host == "127.0.0.1:8787")
+    let ip_host = match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let allowed = [ip_host.as_str(), "localhost"].iter().any(|name| {
+        host == format!("{name}:{}", addr.port()) || (addr.port() == 80 && host == *name)
+    });
+    if !allowed
         || request
             .headers()
             .get(header::ORIGIN)
@@ -43,6 +51,30 @@ async fn local_only(request: Request, next: Next) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+async fn read_image(path: PathBuf) -> Result<axum::body::Bytes, StatusCode> {
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !metadata.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if metadata.len() > chat::IMAGE_LIMIT as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut bytes = Vec::new();
+    file.take(chat::IMAGE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if bytes.len() > chat::IMAGE_LIMIT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(bytes.into())
 }
 
 #[derive(Deserialize)]
@@ -72,12 +104,7 @@ async fn workspace_image(Query(image): Query<ImagePath>) -> Result<Response, Sta
         "svg" => "image/svg+xml",
         _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
     };
-    if !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let bytes = read_image(path).await?;
     Ok((
         [
             (header::CONTENT_TYPE, mime),
@@ -122,13 +149,8 @@ async fn generated_image(
             .await
             .map_err(|_| StatusCode::NOT_FOUND)?;
         let workspace = std::env::current_dir().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let codex_home = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|home| home.join(".codex")));
         if !path.starts_with(workspace) {
-            let root = codex_home
-                .ok_or(StatusCode::NOT_FOUND)?
-                .join("generated_images");
+            let root = image.extra_root.ok_or(StatusCode::NOT_FOUND)?;
             let root = tokio::fs::canonicalize(root)
                 .await
                 .map_err(|_| StatusCode::NOT_FOUND)?;
@@ -136,10 +158,7 @@ async fn generated_image(
                 return Err(StatusCode::NOT_FOUND);
             }
         }
-        tokio::fs::read(path)
-            .await
-            .map_err(|_| StatusCode::NOT_FOUND)?
-            .into()
+        read_image(path).await?
     };
     let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
@@ -171,92 +190,52 @@ async fn events(
     let chat = sessions
         .chat(query.session.unwrap_or(1))
         .ok_or(StatusCode::NOT_FOUND)?;
-    let events = WatchStream::new(chat.view).map(|view| {
-        Ok(Event::default()
-            .json_data(view)
-            .expect("serializable conversation"))
+    let snapshots = chat.snapshots();
+    let events = WatchStream::new(snapshots).map(move |snapshot| {
+        let _lease = &chat.prompts;
+        Ok(Event::default().data(snapshot))
     });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }
 
-#[derive(Deserialize)]
-struct Input {
-    model: Option<String>,
-    edit_turn: Option<String>,
-    text: String,
-}
-
-async fn submit(
-    State(sessions): State<Sessions>,
-    Query(query): Query<Session>,
-    Json(input): Json<Input>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let text = input.text.trim();
-    if text.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Enter a message".into()));
-    }
-    let mut id = query.session.unwrap_or(1);
-    if let Some(turn) = &input.edit_turn {
-        id = sessions
-            .create(Some((id, turn)))
-            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
-            .id;
-    }
-    let chat = sessions
-        .chat(id)
-        .ok_or((StatusCode::NOT_FOUND, "Unknown chat".into()))?;
-    if input.edit_turn.is_some() {
-        let mut view = chat.view.clone();
-        view.wait_for(|s| s.status != chat::Status::Connecting)
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Adapter disconnected".into(),
-                )
-            })?;
-        if view.borrow().status == chat::Status::Offline {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                view.borrow().error.clone().unwrap_or_default(),
-            ));
-        }
-    }
-    let (accepted, reply) = oneshot::channel();
-    chat.prompts
-        .try_send(Prompt {
-            text: text.into(),
-            model: input.model,
-            accepted,
-        })
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Adapter unavailable or busy".into(),
-            )
-        })?;
-    reply
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Adapter disconnected during submission".into(),
-            )
-        })?
-        .map_err(|e| (StatusCode::CONFLICT, e))?;
-    Ok((StatusCode::ACCEPTED, [("x-session-id", id.to_string())]))
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    let addr = "127.0.0.1:8787";
+    let addr: SocketAddr = std::env::var("MISAKAS_LISTEN_ADDR")
+        .or_else(|error| match error {
+            std::env::VarError::NotPresent => Ok("127.0.0.1:8787".to_owned()),
+            other => Err(other),
+        })?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("MISAKAS_LISTEN_ADDR must be an IP address and port"))?;
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "MISAKAS_LISTEN_ADDR requires a loopback address"
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
     let dir = std::env::var_os("MISAKAS_STATE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| ".misakas".into());
-    let sessions = Sessions::open(dir, |state_dir| {
-        chat::Chat::start(codex::Codex { state_dir })
-    })?;
+    let mut sessions = Sessions::open(
+        dir,
+        |state_dir| chat::Chat::start(codex::Codex { state_dir }),
+        codex::prepare_branch,
+    )?;
+    if let Some(url) = std::env::var_os("MISAKAS_DATABASE_URL") {
+        let url = url
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Invalid MISAKAS_DATABASE_URL"))?;
+        let instance = std::env::var("MISAKAS_INSTANCE_ID").unwrap_or_else(|_| "local".into());
+        sessions.journal = Some(postgres::PromptJournal::open(&url, instance).await?);
+    }
+    submission::recover_branches(&sessions);
+    let idle_sessions = sessions.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            idle_sessions.reap_idle(std::time::Duration::from_secs(300));
+        }
+    });
     let app = Router::new()
         .route(
             "/",
@@ -285,6 +264,24 @@ async fn main() -> Result<()> {
                 (
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!(concat!(env!("OUT_DIR"), "/motion.js")),
+                )
+            }),
+        )
+        .route(
+            "/markdown.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!(concat!(env!("OUT_DIR"), "/markdown.js")),
+                )
+            }),
+        )
+        .route(
+            "/connection.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!(concat!(env!("OUT_DIR"), "/connection.js")),
                 )
             }),
         )
@@ -328,9 +325,9 @@ async fn main() -> Result<()> {
         .route("/api/generated-image", get(generated_image))
         .route("/api/images", get(workspace_image))
         .route("/api/events", get(events))
-        .route("/api/messages", post(submit))
+        .route("/api/messages", post(submission::submit))
         .layer(DefaultBodyLimit::max(128 * 1024))
-        .layer(middleware::from_fn(local_only))
+        .layer(middleware::from_fn_with_state(addr, local_only))
         .with_state(sessions);
     eprintln!("Misakas is listening at http://{addr}");
     axum::serve(listener, app).await?;
@@ -340,6 +337,18 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod image_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_file_is_rejected_before_reading() {
+        let path = std::env::temp_dir().join(format!("misakas-large-image-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(chat::IMAGE_LIMIT as u64 + 1).unwrap();
+        assert_eq!(
+            read_image(path.clone()).await.unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn serves_workspace_images_only() {

@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
     sync::{mpsc, watch},
 };
@@ -13,27 +13,60 @@ pub struct Codex {
     pub state_dir: PathBuf,
 }
 
+fn generated_images_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|dir| dir.join(".codex")))
+        .map(|dir| dir.join("generated_images"))
+}
+
+pub fn prepare_branch(dir: &std::path::Path, branch: &Branch) -> Result<()> {
+    std::fs::write(dir.join("branch.json"), serde_json::to_vec(branch)?)?;
+    Ok(())
+}
+
 struct Wire {
     input: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    output: BufReader<ChildStdout>,
+    frame: Vec<u8>,
 }
 
 impl Wire {
     async fn send(&mut self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
-        self.input.write_all(&bytes).await?;
-        self.input.flush().await?;
+        tokio::time::timeout(SETUP_TIMEOUT, async {
+            self.input.write_all(&bytes).await?;
+            self.input.flush().await
+        })
+        .await
+        .context("Codex transport write timed out")??;
         Ok(())
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let line = self
-            .lines
-            .next_line()
-            .await?
-            .context("Codex app server disconnected")?;
-        Ok(serde_json::from_str(&line)?)
+        // Keep partial frames across cancellation by the prompt/stdio select loop.
+        const FRAME_LIMIT: usize = 64 * 1024 * 1024;
+        loop {
+            let chunk = self.output.fill_buf().await?;
+            anyhow::ensure!(!chunk.is_empty(), "Codex app server disconnected");
+            let end = chunk.iter().position(|&byte| byte == b'\n');
+            let len = end.unwrap_or(chunk.len());
+            anyhow::ensure!(
+                len <= FRAME_LIMIT - self.frame.len(),
+                "Codex response exceeds 64 MiB"
+            );
+            self.frame.extend_from_slice(&chunk[..len]);
+            self.output.consume(len + usize::from(end.is_some()));
+            if end.is_some() {
+                let message = serde_json::from_slice(&self.frame)?;
+                self.frame.clear();
+                if self.frame.capacity() > 1024 * 1024 {
+                    self.frame.shrink_to_fit();
+                }
+                return Ok(message);
+            }
+        }
     }
 
     async fn unsupported(&mut self, message: &Value) -> Result<()> {
@@ -59,6 +92,30 @@ impl Wire {
     }
 }
 
+fn decode_image(result: &str, limit: usize) -> Option<axum::body::Bytes> {
+    let data = result
+        .split_once(";base64,")
+        .map_or(result, |(_, data)| data);
+    if data.is_empty() || data.len() > limit.div_ceil(3) * 4 {
+        return None;
+    }
+    let padding = data
+        .as_bytes()
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|&&b| b == b'=')
+        .count();
+    if (data.len() / 4 * 3).saturating_sub(padding) > limit {
+        return None;
+    }
+    STANDARD
+        .decode(data)
+        .ok()
+        .filter(|bytes| bytes.len() <= limit)
+        .map(Into::into)
+}
+
 fn chat_item(item: &Value, turn: &str, order: usize) -> Option<Message> {
     let mut image = None;
     let (role, text) = match item["type"].as_str()? {
@@ -68,19 +125,17 @@ fn chat_item(item: &Value, turn: &str, order: usize) -> Option<Message> {
                 .as_str()
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from);
-            let bytes = item["result"].as_str().and_then(|result| {
-                let data = result
-                    .split_once(";base64,")
-                    .map_or(result, |(_, data)| data);
-                if data.is_empty() {
-                    return None;
-                }
-                STANDARD.decode(data).ok().map(Into::into)
-            });
+            let bytes = item["result"]
+                .as_str()
+                .and_then(|result| decode_image(result, IMAGE_LIMIT));
             if path.is_none() && bytes.is_none() {
                 return None;
             }
-            image = Some(GeneratedImage { path, bytes });
+            image = Some(GeneratedImage {
+                path,
+                bytes,
+                extra_root: generated_images_dir(),
+            });
             ("image", "Generated image".to_owned())
         }
         "userMessage" => (
@@ -242,6 +297,7 @@ fn update(state: &mut Conversation, method: &str, p: &Value) {
                     }
                     _ => (&["prompt", "receiverThreadIds", "model"], &["agentsStates"]),
                 };
+                state.activity_version += 1;
                 let mut activity = Activity {
                     order,
                     id: id.into(),
@@ -274,6 +330,98 @@ fn update(state: &mut Conversation, method: &str, p: &Value) {
     }
 }
 
+async fn initialize(
+    wire: &mut Wire,
+    state_dir: &std::path::Path,
+    view: &watch::Sender<Conversation>,
+) -> Result<String> {
+    wire.setup_request(
+        1,
+        "initialize",
+        json!({"clientInfo":{"name":"misakas","version":"0.1.0"}}),
+    )
+    .await?;
+    wire.send(json!({"method":"initialized"})).await?;
+    tokio::fs::create_dir_all(state_dir).await?;
+    let session_path = state_dir.join("codex-thread");
+    let mut options =
+        json!({"cwd":std::env::current_dir()?,"sandbox":"read-only","approvalPolicy":"never"});
+    let method = match tokio::fs::read_to_string(&session_path).await {
+        Ok(id) => {
+            options["threadId"] = json!(id.trim());
+            "thread/resume"
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match tokio::fs::read(state_dir.join("branch.json")).await {
+                Ok(bytes) => {
+                    let branch: Branch = serde_json::from_slice(&bytes)?;
+                    let parent =
+                        tokio::fs::read_to_string(branch.source.join("codex-thread")).await?;
+                    options["threadId"] = json!(parent.trim());
+                    options["lastTurnId"] = json!(branch.through);
+                    "thread/fork"
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "thread/start",
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut models = Vec::new();
+    let mut cursor = Value::Null;
+    loop {
+        let page = wire
+            .setup_request(3, "model/list", json!({"cursor":cursor}))
+            .await?;
+        if let Some(entries) = page["data"].as_array() {
+            models.extend(entries.iter().filter_map(|entry| {
+                Some(Model {
+                    id: entry["model"].as_str()?.into(),
+                    name: entry["displayName"].as_str()?.into(),
+                })
+            }));
+        }
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    let result = wire.setup_request(2, method, options).await?;
+    let thread = result["thread"]["id"]
+        .as_str()
+        .context("Missing Codex thread id")?
+        .to_owned();
+    let tmp = session_path.with_extension("tmp");
+    tokio::fs::write(&tmp, &thread).await?;
+    tokio::fs::rename(tmp, session_path).await?;
+    wire.send(json!({"id":LIMITS_REQUEST,"method":"account/rateLimits/read","params":{}}))
+        .await?;
+    view.send_modify(|state| restore_view(state, &result, models));
+    Ok(thread)
+}
+
+fn restore_view(state: &mut Conversation, result: &Value, models: Vec<Model>) {
+    state.models = models;
+    state.model = result["model"].as_str().unwrap_or_default().into();
+    if let Some(turns) = result["thread"]["turns"].as_array() {
+        for turn in turns {
+            if let Some(items) = turn["items"].as_array() {
+                for item in items {
+                    update(
+                        state,
+                        "item/completed",
+                        &json!({"turnId":turn["id"],"item":item}),
+                    );
+                }
+                update(state, "turn/completed", &json!({"turn":turn}));
+            }
+        }
+    }
+    state.status = Status::Ready;
+}
+
+const LIMITS_REQUEST: u64 = 4;
+
 impl ChatAdapter for Codex {
     fn name(&self) -> &'static str {
         "Codex"
@@ -293,92 +441,16 @@ impl ChatAdapter for Codex {
             .context("Launching codex app-server")?;
         let mut wire = Wire {
             input: child.stdin.take().unwrap(),
-            lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            frame: Vec::new(),
         };
-        wire.setup_request(
-            1,
-            "initialize",
-            json!({"clientInfo":{"name":"misakas","version":"0.1.0"}}),
-        )
-        .await?;
-        wire.send(json!({"method":"initialized"})).await?;
-        tokio::fs::create_dir_all(&self.state_dir).await?;
-        let session_path = self.state_dir.join("codex-thread");
-        let mut options =
-            json!({"cwd":std::env::current_dir()?,"sandbox":"read-only","approvalPolicy":"never"});
-        let method = match tokio::fs::read_to_string(&session_path).await {
-            Ok(id) => {
-                options["threadId"] = json!(id.trim());
-                "thread/resume"
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match tokio::fs::read(self.state_dir.join("branch.json")).await {
-                    Ok(bytes) => {
-                        #[derive(serde::Deserialize)]
-                        struct Branch {
-                            source: PathBuf,
-                            through: String,
-                        }
-                        let branch: Branch = serde_json::from_slice(&bytes)?;
-                        let parent =
-                            tokio::fs::read_to_string(branch.source.join("codex-thread")).await?;
-                        options["threadId"] = json!(parent.trim());
-                        options["lastTurnId"] = json!(branch.through);
-                        "thread/fork"
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => "thread/start",
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let mut models = Vec::new();
-        let mut cursor = Value::Null;
-        loop {
-            let page = wire
-                .setup_request(3, "model/list", json!({"cursor":cursor}))
-                .await?;
-            if let Some(entries) = page["data"].as_array() {
-                models.extend(entries.iter().filter_map(|entry| {
-                    Some(Model {
-                        id: entry["model"].as_str()?.into(),
-                        name: entry["displayName"].as_str()?.into(),
-                    })
-                }));
-            }
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
-                break;
-            }
-        }
-        let result = wire.setup_request(2, method, options).await?;
-        let thread = result["thread"]["id"]
-            .as_str()
-            .context("Missing Codex thread id")?;
-        view.send_modify(|state| {
-            state.models = models;
-            state.model = result["model"].as_str().unwrap_or_default().into();
-            if let Some(turns) = result["thread"]["turns"].as_array() {
-                for turn in turns {
-                    if let Some(items) = turn["items"].as_array() {
-                        for item in items {
-                            update(
-                                state,
-                                "item/completed",
-                                &json!({"turnId":turn["id"],"item":item}),
-                            );
-                        }
-                        update(state, "turn/completed", &json!({"turn":turn}));
-                    }
-                }
-            }
-            state.status = Status::Ready;
-        });
-        const LIMITS_REQUEST: u64 = 4;
-        wire.send(json!({"id":LIMITS_REQUEST,"method":"account/rateLimits/read","params":{}}))
-            .await?;
+        let thread =
+            tokio::time::timeout(SETUP_TIMEOUT, initialize(&mut wire, &self.state_dir, &view))
+                .await
+                .context("Codex initialization timed out")??;
         let mut rpc_id = LIMITS_REQUEST;
         let mut pending: Option<Prompt> = None;
+        let mut deadline = tokio::time::Instant::now();
         loop {
             let message = tokio::select! {
                 prompt = prompts.recv() => {
@@ -395,14 +467,16 @@ impl ChatAdapter for Codex {
                     let input = json!([{"type": "text", "text": prompt.text}]);
                     let mut params = json!({"threadId":thread,"input":input});
                     if let Some(model) = &prompt.model { params["model"] = json!(model); }
-                    wire.send(json!({
+                    deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+                    tokio::time::timeout_at(deadline, wire.send(json!({
                         "id": rpc_id,
                         "method": "turn/start",
                         "params": params
-                    })).await?;
+                    }))).await.context("Sending the submission timed out")??;
                     pending = Some(prompt);
                     continue;
                 }
+                _ = tokio::time::sleep_until(deadline), if pending.is_some() => bail!("Codex did not acknowledge the submission in time"),
                 incoming = wire.read() => incoming?,
             };
 
@@ -459,11 +533,6 @@ impl ChatAdapter for Codex {
                 if let Some(model) = &prompt.model {
                     view.send_modify(|state| state.model = model.clone());
                 }
-                let tmp = session_path.with_extension("tmp");
-                tokio::fs::write(&tmp, thread).await?;
-                tokio::fs::rename(tmp, &session_path)
-                    .await
-                    .context("Saving Codex thread id")?;
                 let _ = prompt.accepted.send(Ok(()));
             }
         }
@@ -473,6 +542,18 @@ impl ChatAdapter for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_limit_counts_decoded_bytes_in_the_final_base64_group() {
+        assert_eq!(
+            decode_image("data:image/png;base64,YWI=", 2)
+                .unwrap()
+                .as_ref(),
+            b"ab"
+        );
+        assert!(decode_image("YWJj", 2).is_none());
+        assert!(decode_image("!!!!", 4).is_none());
+    }
 
     #[test]
     fn completed_generation_becomes_an_image_message_without_streaming_image_bytes() {
@@ -503,6 +584,7 @@ mod tests {
             status: Status::Working,
             messages: vec![],
             activities: vec![],
+            activity_version: 0,
             turn_started_at: Default::default(),
             models: vec![],
             model: String::new(),

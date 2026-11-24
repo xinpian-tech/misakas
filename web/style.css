@@ -133,8 +133,6 @@ main {
   background: #fff;
 }
 .top {
-  height: 65px;
-  flex: none;
   justify-content: flex-start;
 }
 .top h2 {
@@ -190,7 +188,7 @@ main {
   background: var(--status-mint);
   color: #103d32;
 }
-.status-line.working .turn-prompt :where(.markdown) > :first-child,
+.turn-prompt :where(.markdown) > :first-child,
 .turn-prompt.markdown > :first-child {
   margin-block-start: 0;
 }
@@ -203,7 +201,7 @@ main {
   vertical-align: middle;
 }
 
-.usage-readout {
+.status-line.working .usage-readout {
   color: inherit;
 }
 .status-line.working button:hover {
@@ -421,8 +419,7 @@ main {
 .has-next .history-line {
   right: 0;
 }
-.turn-window,
-.turn-preview {
+.turn-window {
   z-index: 1;
 }
 footer {
