@@ -2,13 +2,42 @@
 name = "misakas"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[lib]
+name = "misakas"
+path = "src/lib.rs"
+
+[[bin]]
+name = "misakas"
+path = "src/main.rs"
+
+[[bin]]
+name = "misaka-codex"
+path = "src/bin/misaka-codex.rs"
+
+[[bin]]
+name = "misaka-meka"
+path = "src/bin/misaka-meka.rs"
+
+[[bin]]
+name = "misaka-directory"
+path = "src/bin/misaka-directory.rs"
 
 [dependencies]
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22.1"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = "2"
+hex = "0.4"
+rand = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
-tokio-postgres = "0.7"
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["fs"] }
+uuid = { version = "1", features = ["v4", "serde"] }

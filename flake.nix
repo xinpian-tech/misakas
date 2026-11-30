@@ -1,23 +1,70 @@
 {
-  description = "Misakas local Codex conversation harness";
+  description = "Misakas federation agent framework and local Codex conversation harness";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
+      forEachSystem = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in {
-      devShells = nixpkgs.lib.genAttrs systems (system:
+      packages = forEachSystem (pkgs:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
-          markdownIt = pkgs.fetchzip {
-            url = "https://registry.npmjs.org/markdown-it/-/markdown-it-15.0.3.tgz";
-            hash = "sha256-SofWjMMFgVtD/SPqCVEJWV6IZaneTJBSESXIQY7vim4=";
+          fs = pkgs.lib.fileset;
+          misakas = pkgs.rustPlatform.buildRustPackage {
+            pname = "misakas";
+            version = "0.1.0";
+            src = fs.toSource {
+              root = ./.;
+              fileset = fs.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./src
+                ./sql
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            # The NixOS VM test (`checks.<system>.federation-demo`) and `cargo test`
+            # cover end-to-end verification; unit tests reading `studio/public` are skipped here.
+            doCheck = false;
           };
         in {
-          default = pkgs.mkShell {
-            MISAKAS_MARKDOWN_IT = "${markdownIt}";
-            packages = with pkgs; [ cargo rustc rustfmt typescript codex bubblewrap postgresql_16 ];
+          inherit misakas;
+          default = misakas;
+        });
+
+      nixosModules = {
+        misakas = import ./nix/module.nix { inherit self; };
+        default = self.nixosModules.misakas;
+      };
+
+      checks = forEachSystem (pkgs: {
+        federation-demo = import ./nix/federation-demo.nix {
+          inherit pkgs;
+          misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
+          misakasModule = self.nixosModules.misakas;
+        };
+
+        local-deployment = import ./nix/local-deployment-test.nix {
+          inherit pkgs;
+          misakasPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.misakas;
+          misakasModule = self.nixosModules.misakas;
+        };
+      });
+
+      apps = forEachSystem (pkgs:
+        let
+          sys = pkgs.stdenv.hostPlatform.system;
+        in {
+          federation-demo-interactive = {
+            type = "app";
+            program = "${self.checks.${sys}.federation-demo.driverInteractive}/bin/nixos-test-driver";
           };
         });
+
+      devShells = forEachSystem (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [ cargo rustc rustfmt nodejs_24 codex bubblewrap postgresql_16 ];
+        };
+      });
     };
 }

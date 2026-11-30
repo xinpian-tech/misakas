@@ -1,0 +1,27 @@
+digraph fleet {
+ graph [bgcolor="#fcfcfb",newrank=true,rankdir=TB, nodesep=0.35,ranksep=0.48,pad=0.24,fontname="DejaVu Sans",fontsize=18,label="Misakas  /  One execution inbox per instance",labelloc=t];
+ node [shape=box,style="rounded,filled",fontname="DejaVu Sans",fontsize=11,color="#7991a4",fillcolor="#ebf3fa",margin="0.17,0.11"];
+ edge [fontname="DejaVu Sans",fontsize=9,color="#486478",fontcolor="#31495a",arrowsize=0.68];
+ ui [label="Studio browser\nHuman prompt / live transcript"];
+ peer [label="Peer Misakas instance\nAddressed jobs and correlated replies"];
+ tg [label="Telegram approval bridge\nAuthorized human decision"];
+ subgraph cluster_host {label="One Misakas instance   ·   repeat per addressed server";color="#94aaa1";style=rounded;fontsize=13;
+ gate [label="Admission & mail routing\nCheck identity, address, policy, dedupe",fillcolor="#def2e5"];
+ db [label="PostgreSQL\nPending mail / grants / delivery receipts\nSessions / queued turns / attempts / events",shape=cylinder,fillcolor="#fff2cc"];
+ api [label="Worker HTTP API\nClaim one eligible turn; renew, append, finish",fillcolor="#def2e5"];
+ directory [label="Yellow pages\nAddresses & capabilities",fillcolor="#f3f4f2"];
+ search [label="Search indexer\nFull-text / pgvector",fillcolor="#f3f4f2"];
+ gate -> db [label="Admit → queue turn\nHold → save mail only"];
+ api -> db [dir=both,label="claim / commit events"];
+ gate -> directory [label="resolve",style=dashed]; db -> search [label="async",style=dashed];
+ }
+ ui -> gate [dir=both,label="POST / SSE"];
+ peer -> gate [dir=both,label="job mail / receipt / reply"];
+ tg -> gate [dir=both,label="approval request / decision"];
+ worker [label="misaka worker  × N\nOne assignment loop; no mail or SQL polling",fillcolor="#eae4fa"];
+ api -> worker [dir=both,label="one claim endpoint / execution updates"];
+ worker -> gate [label="planner tools: list servers / send mail",style=dashed,constraint=false];
+ harness [label="Selected harness + assigned workspace\nCodex app-server or Meka (e.g. DeepSeek profile)",fillcolor="#eae4fa"];
+ worker -> harness [dir=both,label="native harness protocol"];
+ {rank=same;ui;tg;peer} {rank=same;api;search}
+}

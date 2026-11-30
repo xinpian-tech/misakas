@@ -1,0 +1,15 @@
+{
+  "id": "./",
+  "name": "Meka Studio",
+  "short_name": "Meka Studio",
+  "description": "The web interface for Meka",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#161616",
+  "theme_color": "#161616",
+  "icons": [
+    { "src": "meka-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "meka-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

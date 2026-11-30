@@ -13,11 +13,51 @@ pub struct Codex {
     pub state_dir: PathBuf,
 }
 
-fn generated_images_dir() -> Option<PathBuf> {
+/// Where Codex keeps its account, generated images and thread rollouts.
+pub fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|dir| dir.join(".codex")))
-        .map(|dir| dir.join("generated_images"))
+}
+
+fn generated_images_dir() -> Option<PathBuf> {
+    codex_home().map(|dir| dir.join("generated_images"))
+}
+
+/// The rollout Codex appends for a thread: `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`.
+/// The tree is small and shallow; walking it finds a thread without reading any of Codex's
+/// databases, and the newest file wins if an interrupted copy left another behind.
+pub fn rollout_path_in(codex_home: &std::path::Path, thread_id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{thread_id}.jsonl");
+    let mut found = None;
+    find_rollout(&codex_home.join("sessions"), &suffix, 0, &mut found);
+    found
+}
+
+fn find_rollout(dir: &std::path::Path, suffix: &str, depth: usize, found: &mut Option<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            find_rollout(&path, suffix, depth + 1, found);
+        } else if kind.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(suffix))
+            && found.as_ref().is_none_or(|current| current < &path)
+        {
+            *found = Some(path);
+        }
+    }
 }
 
 pub fn prepare_branch(dir: &std::path::Path, branch: &Branch) -> Result<()> {

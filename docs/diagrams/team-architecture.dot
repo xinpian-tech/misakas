@@ -1,0 +1,22 @@
+digraph design {
+ graph [rankdir=TB,newrank=true,bgcolor="#fbfcfe",pad=.32,nodesep=.36,ranksep=.5,fontname="DejaVu Sans",fontsize=19,label="Misakas   /   Team and fleet architecture",labelloc=t];
+ node [shape=box,style="rounded,filled",fontname="DejaVu Sans",fontsize=11,margin=".18,.12",color="#9bafbe",fillcolor="#eaf3fa"];
+ edge [fontname="DejaVu Sans",fontsize=9,color="#52687a",fontcolor="#3c5262",arrowsize=.64];
+ ops [label="LLM provider credentials only\nHome Manager / Ansible",fillcolor="#f0eafb"];
+ studio [label="Studio browser\nTeam members"];
+ peer [label="Other Misakas sites\nAddressed job mail / receipts"];
+ tg [label="Telegram bridge\nHuman approval / denial"];
+ subgraph cluster_site {label="One Misakas site   ·   repeat per server";color="#9eb4b0";fontcolor="#23574e";fontsize=14;style=rounded;
+ acl [label="Misakas sign-in + Studio API\nLocal account and project ACL\nProject owner / writer / reader",fillcolor="#def2ea"];
+ mail [label="Directory + mail admission\nVerify recipient, grant & approval",fillcolor="#def2ea"];
+ db [label="PostgreSQL\nAccounts, password hashes, login sessions\nProjects, memberships, chat history\nPending mail, receipts, queued turns, events",shape=cylinder,fillcolor="#fff2cd"];
+ api [label="Worker API\nOne authorized assignment loop",fillcolor="#def2ea"];
+ idx [label="Search projection\nFull-text / pgvector",fillcolor="#f3f4f4"];
+ {rank=same;acl;mail} {rank=same;api;idx}
+ acl -> db [dir=both,label="scoped reads / writes"]; mail -> db [dir=both,label="hold or admit"];db -> api [dir=both,label="claim / record output"];db -> idx [label="async index"];
+ }
+ worker [label="misaka-codex   |   misaka-meka\nHarness + assigned workspace",fillcolor="#ece9fa"];
+ studio -> acl [dir=both,label="sign in / HTTP / SSE"];peer -> mail [dir=both,label="job / reply"];tg -> mail [dir=both,label="decision"]; api -> worker [dir=both,label="worker HTTP"]; worker -> mail [style=dashed,label="send_mail",constraint=false];
+ ops -> worker [style=dashed,label="provision harness access"];
+ {rank=same;studio;tg;peer}
+}
