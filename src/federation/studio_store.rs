@@ -509,8 +509,8 @@ pub fn parse_studio_mentions_v2(
         // 3. Short `@<name>` matched ASCII case-insensitively strictly against Active ThreadParticipants.
         if matched.is_none() && !token.contains('@') && !token.contains('~') {
             for id in &part_by_name {
-                if rest.len() >= id.name.len()
-                    && rest[..id.name.len()].eq_ignore_ascii_case(&id.name)
+                if let Some(prefix) = rest.get(..id.name.len())
+                    && prefix.eq_ignore_ascii_case(&id.name)
                     && is_mention_boundary_next(rest, id.name.len())
                 {
                     let ci_matches: Vec<&StudioIdentityDto> = participant_identities
@@ -10799,6 +10799,27 @@ mod tests {
         // Code-only and email-only text yields no mentions.
         let ignored_only = "Email user@example.com or agy-delta-302@local or `@agy-delta-302@local`";
         assert!(parse_studio_mentions_v2(ignored_only, &all, &participants).is_empty());
+    }
+
+    #[test]
+    fn mention_parser_handles_multibyte_utf8_at_participant_name_byte_length() {
+        let worker = test_identity(
+            "kalium-worker@local~a7710c7d-906b-462b-9bc3-c01de7e95afc",
+            "kalium-worker",
+        );
+        let participants = vec![worker.clone()];
+
+        // After '@', " 30fps，15 帧" has '帧' at byte offsets 12..15, so slicing
+        // by "kalium-worker".len() (13) lands inside a multi-byte UTF-8 char.
+        let non_mention = "FFmpeg 编解码（640×360 @ 30fps，15 帧，全部 0 报错）";
+        assert!(parse_studio_mentions_v2(non_mention, &participants, &participants).is_empty());
+
+        // Valid short mentions adjacent to CJK text still resolve.
+        let valid = "请 @kalium-worker，看一下；也看看 @KALIUM-WORKER状态";
+        assert_eq!(
+            parse_studio_mentions_v2(valid, &participants, &participants),
+            vec![worker.address]
+        );
     }
 
     #[tokio::test]
