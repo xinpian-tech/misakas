@@ -64,6 +64,7 @@ export interface StudioApi {
   setThreadFocusSeq(seq: number | null, options?: { replace?: boolean }): void;
   openSpawnAgentModal(originThreadId?: string | null): void;
   closeSpawnAgentModal(): void;
+  completeSpawnAgentModal(identity: Identity): void;
   spawnAgent(input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }>;
   spawnAndOpenAgentProfile(
     anchorEl?: HTMLElement | null,

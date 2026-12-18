@@ -1026,6 +1026,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [newThreadDefaultProjectId, setNewThreadDefaultProjectId] = useState<string | null>(null);
   const [spawnAgentModalOpen, setSpawnAgentModalOpen] = useState<boolean>(false);
   const [spawnAgentOriginThreadId, setSpawnAgentOriginThreadId] = useState<string | null>(null);
+  const pendingSpawnModalRef = useRef<{
+    onSpawned?: (identity: Identity) => void;
+    resolve?: (result: { identity?: Identity; error?: string }) => void;
+  } | null>(null);
   const [lastAgentRename, setLastAgentRename] = useState<{
     fromAddress: string;
     toAddress: string;
@@ -2365,10 +2369,32 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     setActiveProjectId(null);
   }, []);
 
+  const settlePendingSpawnModal = useCallback(
+    (result: { identity?: Identity; error?: string }) => {
+      const pending = pendingSpawnModalRef.current;
+      pendingSpawnModalRef.current = null;
+      if (result.identity) {
+        pending?.onSpawned?.(result.identity);
+      }
+      pending?.resolve?.(result);
+    },
+    [],
+  );
+
   const closeSpawnAgentModal = useCallback(() => {
     setSpawnAgentModalOpen(false);
     setSpawnAgentOriginThreadId(null);
-  }, []);
+    settlePendingSpawnModal({});
+  }, [settlePendingSpawnModal]);
+
+  const completeSpawnAgentModal = useCallback(
+    (identity: Identity) => {
+      setSpawnAgentModalOpen(false);
+      setSpawnAgentOriginThreadId(null);
+      settlePendingSpawnModal({ identity });
+    },
+    [settlePendingSpawnModal],
+  );
 
   const spawnAgent = useCallback(
     async (input: SpawnAgentInput): Promise<{ identity?: Identity; error?: string }> => {
@@ -2481,58 +2507,35 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const spawnAndOpenAgentProfile = useCallback(
-    async (
-      anchorEl?: HTMLElement | null,
+    (
+      _anchorEl?: HTMLElement | null,
       options?: {
         originThreadId?: string | null;
         onSpawned?: (identity: Identity) => void;
       },
     ): Promise<{ identity?: Identity; error?: string }> => {
-      const rawRect = anchorEl?.getBoundingClientRect();
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-      const anchorRect =
-        rawRect && (rawRect.width > 0 || rawRect.height > 0)
-          ? {
-              left: rawRect.left,
-              right: rawRect.right,
-              top: rawRect.top,
-              bottom: rawRect.bottom,
-              width: rawRect.width,
-              height: rawRect.height,
-            }
-          : {
-              left: Math.round(vw / 2 - 120),
-              right: Math.round(vw / 2 + 120),
-              top: Math.round(vh / 2 - 160),
-              bottom: Math.round(vh / 2 - 120),
-              width: 240,
-              height: 40,
-            };
-
-      const firstWorker = workerResources[0];
-      if (!firstWorker) {
-        return { error: '请选择一个可用的 Worker 资源' };
-      }
-
-      const res = await spawnAgent({
-        workerAddress: firstWorker.address,
-        originThreadId: options?.originThreadId ?? undefined,
+      // workerAddress / harness are immutable after spawn, so always open the
+      // selection modal instead of eagerly spawning with workerResources[0].
+      settlePendingSpawnModal({});
+      return new Promise((resolve) => {
+        pendingSpawnModalRef.current = {
+          onSpawned: options?.onSpawned,
+          resolve,
+        };
+        setSpawnAgentOriginThreadId(options?.originThreadId ?? null);
+        setSpawnAgentModalOpen(true);
       });
-      if (res.identity) {
-        options?.onSpawned?.(res.identity);
-        setIdentityPopoverState({ address: res.identity.address, anchorRect });
-      }
-      return res;
     },
-    [spawnAgent, workerResources],
+    [settlePendingSpawnModal],
   );
 
   const openSpawnAgentModal = useCallback(
     (originThreadId?: string | null) => {
-      void spawnAndOpenAgentProfile(null, { originThreadId: originThreadId ?? null });
+      settlePendingSpawnModal({});
+      setSpawnAgentOriginThreadId(originThreadId ?? null);
+      setSpawnAgentModalOpen(true);
     },
-    [spawnAndOpenAgentProfile],
+    [settlePendingSpawnModal],
   );
 
   const updateAgent = useCallback(
@@ -5834,6 +5837,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       archiveAgent,
       openSpawnAgentModal,
       closeSpawnAgentModal,
+      completeSpawnAgentModal,
       setComposerDraft,
       insertTextIntoComposer,
       addComposerAttachment,
@@ -6035,6 +6039,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       archiveAgent,
       openSpawnAgentModal,
       closeSpawnAgentModal,
+      completeSpawnAgentModal,
       setComposerDraft,
       insertTextIntoComposer,
       addComposerAttachment,

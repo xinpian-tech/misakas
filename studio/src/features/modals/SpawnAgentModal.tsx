@@ -1,9 +1,46 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useStudio } from '../../api/studioContext';
 import { parseIdentityAddress } from '../../api/wakePlan';
 import { useI18n, useSliceT } from '../../i18n';
 import { SHELL_MESSAGES } from '../../i18n/shellMessages';
-import type { SpawnAgentInput } from '../../types/models';
+import type { SpawnAgentInput, WorkerResource } from '../../types/models';
+
+export function reconcileSpawnWorkerSelection(
+  currentWorkerAddress: string,
+  workerResources: readonly Pick<WorkerResource, 'address' | 'defaultModel'>[],
+): { workerAddress: string; defaultModel: string } | null {
+  if (
+    currentWorkerAddress &&
+    workerResources.some((w) => w.address === currentWorkerAddress)
+  ) {
+    return null;
+  }
+  const fallback = workerResources[0];
+  const nextAddress = fallback?.address ?? '';
+  if (nextAddress === currentWorkerAddress) {
+    return null;
+  }
+  return {
+    workerAddress: nextAddress,
+    defaultModel: fallback?.defaultModel ?? '',
+  };
+}
+
+export function resolveModelOnWorkerChange(
+  currentModel: string,
+  prevWorker: Pick<WorkerResource, 'defaultModel'> | null | undefined,
+  nextWorker: Pick<WorkerResource, 'defaultModel'> | null | undefined,
+): string | null {
+  const nextDefault = nextWorker?.defaultModel ?? '';
+  if (nextDefault) {
+    return nextDefault;
+  }
+  const prevDefault = prevWorker?.defaultModel ?? '';
+  if (prevDefault && currentModel === prevDefault) {
+    return '';
+  }
+  return null;
+}
 
 export interface SpawnAgentFieldsProps {
   workerAddress: string;
@@ -57,8 +94,9 @@ export function SpawnAgentFields({
             const nextAddr = e.target.value;
             onWorkerAddressChange(nextAddr);
             const nextWorker = workerResources.find((w) => w.address === nextAddr);
-            if (nextWorker?.defaultModel) {
-              onModelChange(nextWorker.defaultModel);
+            const nextModel = resolveModelOnWorkerChange(model, selectedWorker, nextWorker);
+            if (nextModel !== null) {
+              onModelChange(nextModel);
             }
           }}
         >
@@ -153,6 +191,7 @@ export function SpawnAgentModal() {
     spawnAgentModalOpen,
     spawnAgentOriginThreadId,
     closeSpawnAgentModal,
+    completeSpawnAgentModal,
     spawnAgent,
   } = useStudio();
 
@@ -163,28 +202,44 @@ export function SpawnAgentModal() {
   const [sandboxMode, setSandboxMode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!spawnAgentModalOpen) return;
-    const firstWorker = workerResources[0];
-    setWorkerAddress(firstWorker?.address ?? '');
-    setName('');
-    setModel(firstWorker?.defaultModel ?? '');
-    setReasoningEffort('');
-    setSandboxMode('');
-    setSubmitting(false);
-    setError(null);
-  }, [spawnAgentModalOpen, workerResources]);
+    if (!spawnAgentModalOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const firstWorker = workerResources[0];
+      setWorkerAddress(firstWorker?.address ?? '');
+      setName('');
+      setModel(firstWorker?.defaultModel ?? '');
+      setReasoningEffort('');
+      setSandboxMode('');
+      setSubmitting(false);
+      setError(null);
+      return;
+    }
+    const next = reconcileSpawnWorkerSelection(workerAddress, workerResources);
+    if (next !== null) {
+      setWorkerAddress(next.workerAddress);
+      setModel((prev) => (prev.trim() ? prev : next.defaultModel));
+    }
+  }, [spawnAgentModalOpen, workerAddress, workerResources]);
 
   useEffect(() => {
     if (!spawnAgentModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         closeSpawnAgentModal();
       }
     };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
   }, [spawnAgentModalOpen, closeSpawnAgentModal]);
 
   if (!spawnAgentModalOpen) return null;
@@ -227,12 +282,17 @@ export function SpawnAgentModal() {
       setError(res.error);
       return;
     }
-    closeSpawnAgentModal();
+    if (res.identity) {
+      completeSpawnAgentModal(res.identity);
+    } else {
+      closeSpawnAgentModal();
+    }
   };
 
   return (
     <div
       className="overlay center"
+      style={{ zIndex: 70 }}
       role="dialog"
       aria-modal="true"
       aria-labelledby="spawnAgentModalTitle"

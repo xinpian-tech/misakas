@@ -14,6 +14,7 @@ import { InboxDashboard } from './features/dashboard/InboxDashboard';
 import { StudioEditorPane } from './features/editor/StudioEditorPane';
 import { NewProjectModal } from './features/modals/NewProjectModal';
 import { NewThreadModal } from './features/modals/NewThreadModal';
+import { SpawnAgentModal } from './features/modals/SpawnAgentModal';
 import { GlobalWikiDashboard } from './features/projects/GlobalWikiDashboard';
 import { ProjectDashboard } from './features/projects/ProjectDashboard';
 import { ProjectWikiPage } from './features/projects/ProjectWikiPage';
@@ -368,6 +369,7 @@ function StudioShell(): JSX.Element {
       <ArchivedThreadsModal />
       <NewThreadModal />
       <NewProjectModal />
+      <SpawnAgentModal />
     </>
   );
 }
