@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowUp, Plus } from 'lucide-react';
 import { useStudio } from '../../api/studioContext';
-import { parseIdentityAddress } from '../../api/wakePlan';
+import { extractMentions, parseIdentityAddress } from '../../api/wakePlan';
 import { Avatar } from '../../components/Avatar';
 import { IdentityBadge } from '../../components/IdentityBadge';
 import { useI18n, useSliceT } from '../../i18n';
@@ -24,6 +24,7 @@ import {
   NT_DEFAULT_HEIGHT,
   NT_DEFAULT_WIDTH,
   NT_LINE_HEIGHT,
+  pickDefaultThreadWorker,
   type IslandRect,
   type MentionToken,
   type ResizeDir,
@@ -517,11 +518,23 @@ export function NewThreadModal() {
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt) return;
 
+    const mentionedAddrs = extractMentions(trimmedPrompt, identities);
+    const hasMentionedAgent = mentionedAddrs.some((addr) => {
+      const id = identities.find((item) => item.address === addr);
+      return Boolean(id && id.kind === 'agent' && !id.archived && id.status !== 'archived');
+    });
+    const viewerSite =
+      identities.find((item) => item.address === viewer)?.site ?? parseIdentityAddress(viewer).site;
+    const defaultWorker = hasMentionedAgent
+      ? null
+      : pickDefaultThreadWorker(workerResources, viewerSite, viewer);
+
     const createdId = createThread({
       title: resolvedTitle.trim(),
       prompt: trimmedPrompt,
       projectId: resolvedProjectId,
       summaryAgent: resolvedSummaryAgent,
+      spawnAgent: defaultWorker ? { workerAddress: defaultWorker.address } : undefined,
     });
 
     if (createdId && editingDraft) {

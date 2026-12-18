@@ -344,7 +344,7 @@ export type IdentityPopoverState = {
 
 export interface WakeEntry {
   address: string;
-  reason: 'mention' | 'auto-subscribe' | 'subscriber';
+  reason: 'mention' | 'auto-subscribe' | 'thread-reply' | 'subscriber';
   skipped: boolean;
 }
 

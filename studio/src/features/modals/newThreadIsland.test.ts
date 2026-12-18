@@ -14,6 +14,7 @@ import {
   NT_MIN_HEIGHT,
   NT_MIN_WIDTH,
   NT_VIEWPORT_MARGIN,
+  pickDefaultThreadWorker,
 } from './newThreadIsland';
 
 describe('newThreadIsland helpers', () => {
@@ -115,5 +116,64 @@ describe('newThreadIsland helpers', () => {
       'b@local',
       'create',
     ]);
+  });
+
+  it('picks an online usable local worker as default thread agent worker', () => {
+    const workers = [
+      {
+        id: 'w-remote',
+        address: 'remote-agy@peer',
+        name: 'remote-agy',
+        site: 'peer',
+        harness: 'agy',
+        status: 'online' as const,
+        description: '',
+        owners: [],
+        sharable: true,
+      },
+      {
+        id: 'w-private',
+        address: 'priv@local',
+        name: 'priv',
+        site: 'local',
+        harness: 'codex',
+        status: 'online' as const,
+        description: '',
+        owners: ['bob@local~2'],
+        sharable: false,
+      },
+      {
+        id: 'w-idle',
+        address: 'idle@local',
+        name: 'idle',
+        site: 'local',
+        harness: 'codex',
+        status: 'idle' as const,
+        description: '',
+        owners: [],
+        sharable: true,
+      },
+      {
+        id: 'w-online',
+        address: 'online@local',
+        name: 'online',
+        site: 'local',
+        harness: 'agy',
+        status: 'online' as const,
+        description: '',
+        owners: [],
+        sharable: true,
+      },
+    ];
+
+    expect(pickDefaultThreadWorker(workers, 'local', 'alice@local~1')?.address).toBe(
+      'online@local',
+    );
+    expect(pickDefaultThreadWorker(workers, 'local', 'bob@local~2')?.address).toBe('priv@local');
+    expect(pickDefaultThreadWorker([workers[2]!], 'local', 'alice@local~1')?.address).toBe(
+      'idle@local',
+    );
+    expect(pickDefaultThreadWorker([workers[0]!, workers[1]!], 'local', 'alice@local~1')).toBeNull();
+    expect(pickDefaultThreadWorker(workers, '', 'alice@local~1')).toBeNull();
   });
 });

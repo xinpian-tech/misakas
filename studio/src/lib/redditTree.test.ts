@@ -4,9 +4,11 @@ import {
   ancestorSeqsOf,
   buildRedditCommentTree,
   isSeqVisibleInPage,
+  latestPageRootForThread,
   maxRelativeDepthForWidth,
   pageRootForSeq,
   previousLevelSeqForFocus,
+  relativeDepthInPage,
 } from './redditTree';
 
 describe('buildRedditCommentTree', () => {
@@ -94,5 +96,24 @@ describe('buildRedditCommentTree', () => {
     expect(previousLevelSeqForFocus(parentBySeq, 4, 3)).toBeNull();
     expect(previousLevelSeqForFocus(parentBySeq, 7, 3)).toBe(4);
     expect(previousLevelSeqForFocus(parentBySeq, 10, 3)).toBe(7);
+
+    // latestPageRootForThread jumps to the full last page containing maxSeq
+    expect(latestPageRootForThread(parentBySeq, 1, 3)).toBeNull();
+    expect(latestPageRootForThread(parentBySeq, 4, 3)).toBeNull();
+    expect(latestPageRootForThread(parentBySeq, 5, 3)).toBe(4);
+    expect(latestPageRootForThread(parentBySeq, 7, 3)).toBe(4);
+    expect(latestPageRootForThread(parentBySeq, 8, 3)).toBe(7);
+    expect(latestPageRootForThread(parentBySeq, 10, 3)).toBe(7);
+    expect(latestPageRootForThread(parentBySeq, 0, 3)).toBeNull();
+
+    // relativeDepthInPage returns 0-based indentation depth within the focused page
+    expect(relativeDepthInPage(parentBySeq, null, null, 3)).toBe(0);
+    expect(relativeDepthInPage(parentBySeq, null, 1, 3)).toBe(0);
+    expect(relativeDepthInPage(parentBySeq, null, 3, 3)).toBe(2);
+    expect(relativeDepthInPage(parentBySeq, null, 5, 3)).toBe(3);
+    expect(relativeDepthInPage(parentBySeq, 4, 4, 3)).toBe(0);
+    expect(relativeDepthInPage(parentBySeq, 4, 6, 3)).toBe(2);
+    expect(relativeDepthInPage(parentBySeq, 4, 7, 3)).toBe(3);
+    expect(relativeDepthInPage(parentBySeq, 4, 2, 3)).toBe(0);
   });
 });

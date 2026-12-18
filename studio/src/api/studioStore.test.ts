@@ -229,6 +229,23 @@ describe('computeWakePlan', () => {
       { address: 'carol@idc', reason: 'subscriber', skipped: true },
     ]);
   });
+
+  it('wakes all subscribed mention-policy agents when replying while keeping auto/mention reasons and skip flags', () => {
+    const plan = computeWakePlan(
+      th42,
+      '@codex-5.3@laptop replying here',
+      'alice@laptop',
+      INITIAL_IDENTITIES,
+      { 'qwen-coder@laptop': true },
+      { isReply: true },
+    );
+
+    expect(plan.agents).toEqual([
+      { address: 'codex-5.3@laptop', reason: 'mention', skipped: false },
+      { address: 'claude-opus@idc', reason: 'auto-subscribe', skipped: false },
+      { address: 'qwen-coder@laptop', reason: 'thread-reply', skipped: true },
+    ]);
+  });
 });
 
 describe('project & thread access helpers', () => {

@@ -2037,8 +2037,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const computeThreadWakePlan = useCallback(
     (thread: Thread, draftText: string): WakePlan =>
-      computeWakePlan(thread, draftText, viewer, identities, skippedWakeByThread[thread.id]),
-    [identities, skippedWakeByThread, viewer],
+      computeWakePlan(thread, draftText, viewer, identities, skippedWakeByThread[thread.id], {
+        isReply: Boolean(replyTargetByThread[thread.id]),
+      }),
+    [identities, replyTargetByThread, skippedWakeByThread, viewer],
   );
 
   const getThreadWorkspaceSlug = useCallback(
@@ -2488,7 +2490,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                   ...t,
                   participants: [
                     ...t.participants,
-                    { address: newAgent.address, subscribed: true, triggerPolicy: 'mention' },
+                    { address: newAgent.address, subscribed: true, triggerPolicy: 'auto' },
                   ],
                 }
               : t,
@@ -3570,7 +3572,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 {
                   address: offlineSpawned.address,
                   subscribed: true,
-                  triggerPolicy: 'mention' as const,
+                  triggerPolicy: 'auto' as const,
                 },
               ]
             : []),
@@ -4300,9 +4302,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       if (!rawDraft && attachments.length === 0) return false;
 
       const skippedMap = skippedWakeByThread[threadId];
-      const plan = computeWakePlan(thread, rawDraft, viewer, identities, skippedMap);
-      const mentions = extractMentions(rawDraft, identities);
       const replyTarget = replyTargetByThread[threadId] ?? null;
+      const plan = computeWakePlan(thread, rawDraft, viewer, identities, skippedMap, {
+        isReply: Boolean(replyTarget),
+      });
+      const mentions = extractMentions(rawDraft, identities);
       const nextSeq = getMaxSeq(thread.items) + 1;
       const createdAt = nowTime();
 
@@ -4449,6 +4453,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setComposerAttachmentsByThread((prev) => ({ ...prev, [threadId]: [] }));
       setReplyTargetByThread((prev) => ({ ...prev, [threadId]: null }));
       setSkippedWakeByThread((prev) => ({ ...prev, [threadId]: {} }));
+      if (threadId === activeThreadId) {
+        scrollNonceRef.current += 1;
+        setScrollTargetSeq({ seq: nextSeq, nonce: scrollNonceRef.current });
+      }
 
       if (backendConnectedRef.current) {
         void apiCreatePost(
@@ -4550,6 +4558,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       return true;
     },
     [
+      activeThreadId,
       composerAttachmentsByThread,
       composerDraftByThread,
       getThreadAccess,

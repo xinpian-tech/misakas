@@ -1,8 +1,10 @@
+import { Plus, TriangleAlert } from 'lucide-react';
 import {
   useEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ChangeEvent,
   type KeyboardEvent,
 } from 'react';
@@ -19,6 +21,11 @@ import {
   prettifyPlainTextMentions,
 } from '../../lib/identityPrettifier';
 import { MarkdownBody } from '../../lib/markdownLite';
+import {
+  buildRedditCommentTree,
+  maxRelativeDepthForWidth,
+  relativeDepthInPage,
+} from '../../lib/redditTree';
 import type {
   Attachment,
   Thread,
@@ -53,6 +60,7 @@ export function Composer({ thread }: ComposerProps) {
     composerAttachmentsByThread,
     replyTargetByThread,
     skippedWakeByThread,
+    threadFocusSeq,
     getThreadAccess,
     computeThreadWakePlan,
     setComposerDraft,
@@ -71,12 +79,38 @@ export function Composer({ thread }: ComposerProps) {
   const t = useSliceT(THREAD_MESSAGES);
 
   const access = getThreadAccess(thread);
+  const composerTimelineRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [editorMode, setEditorMode] = useState<'write' | 'preview'>('write');
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
+  const [confirmNoAgentSend, setConfirmNoAgentSend] = useState(false);
+  const [maxRelativeDepth, setMaxRelativeDepth] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 720 ? 3 : 6,
+  );
+
+  useEffect(() => {
+    const parentEl = composerTimelineRef.current?.parentElement;
+    if (!parentEl) return undefined;
+    const updateWidth = (width: number) => {
+      if (width <= 0) return;
+      const next = maxRelativeDepthForWidth(width);
+      setMaxRelativeDepth((prev) => (prev === next ? prev : next));
+    };
+    const cs = window.getComputedStyle(parentEl);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    updateWidth(parentEl.clientWidth - padX);
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(parentEl);
+    return () => ro.disconnect();
+  }, [access.canTalk, thread.id]);
 
   const draft = composerDraftByThread[thread.id] ?? '';
   const attachments = composerAttachmentsByThread[thread.id] ?? [];
@@ -88,6 +122,7 @@ export function Composer({ thread }: ComposerProps) {
     setEditorMode('write');
     setMentionQuery(null);
     setAttachOpen(false);
+    setConfirmNoAgentSend(false);
   }, [thread.id]);
 
   useEffect(() => {
@@ -107,6 +142,22 @@ export function Composer({ thread }: ComposerProps) {
     document.addEventListener('mousedown', handleDocClick);
     return () => document.removeEventListener('mousedown', handleDocClick);
   }, [attachOpen]);
+
+  const parentBySeq = useMemo(() => buildRedditCommentTree(thread).parentBySeq, [thread]);
+  const replyDepth = useMemo(
+    () =>
+      relativeDepthInPage(
+        parentBySeq,
+        threadFocusSeq,
+        replyTarget?.seq ?? null,
+        maxRelativeDepth,
+      ),
+    [maxRelativeDepth, parentBySeq, replyTarget?.seq, threadFocusSeq],
+  );
+  const composerTimelineStyle = useMemo(
+    () => ({ '--composer-reply-depth': replyDepth }) as CSSProperties,
+    [replyDepth],
+  );
 
   const activeAgentCount = useMemo(
     () =>
@@ -147,6 +198,10 @@ export function Composer({ thread }: ComposerProps) {
     () => wakePlan.agents.filter((e) => !e.skipped),
     [wakePlan.agents],
   );
+
+  useEffect(() => {
+    setConfirmNoAgentSend(false);
+  }, [draft, replyTarget?.seq, wokenAgents.length]);
 
   const notifiedHumans = useMemo(
     () => wakePlan.humans.filter((e) => !e.skipped && e.address !== viewer),
@@ -285,13 +340,18 @@ export function Composer({ thread }: ComposerProps) {
     setAttachOpen(false);
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = (force = false) => {
     if (!draft.trim()) return;
+    if (!force && !confirmNoAgentSend && wokenAgents.length === 0) {
+      setConfirmNoAgentSend(true);
+      return;
+    }
     const sent = submitPost(thread.id);
     if (sent) {
       setEditorMode('write');
       setMentionQuery(null);
       setAttachOpen(false);
+      setConfirmNoAgentSend(false);
     }
   };
 
@@ -306,6 +366,9 @@ export function Composer({ thread }: ComposerProps) {
       } else if (attachOpen) {
         e.preventDefault();
         setAttachOpen(false);
+      } else if (confirmNoAgentSend) {
+        e.preventDefault();
+        setConfirmNoAgentSend(false);
       }
     }
   };
@@ -316,6 +379,8 @@ export function Composer({ thread }: ComposerProps) {
         return t('reasonMention');
       case 'auto-subscribe':
         return t('reasonAutoSubscribe');
+      case 'thread-reply':
+        return t('reasonThreadReply');
       case 'subscriber':
         return t('reasonSubscriber');
     }
@@ -353,7 +418,12 @@ export function Composer({ thread }: ComposerProps) {
   };
 
   return (
-    <div className="gl-timeline">
+    <div
+      ref={composerTimelineRef}
+      className="gl-timeline gl-composer-timeline"
+      data-reply-depth={replyDepth}
+      style={composerTimelineStyle}
+    >
       <div className="gl-composer-row">
         <div className="gl-spine-node">
           <Avatar address={viewer} size="md" />
@@ -467,7 +537,7 @@ export function Composer({ thread }: ComposerProps) {
             )}
 
             <div className="gl-editor-body">
-              {mentionQuery !== null && (mentionMatches.length > 0 || activeAgentCount === 0) && (
+              {mentionQuery !== null && (
                 <div className="mention-popover">
                   {activeAgentCount === 0 && (
                     <div className="gl-mention-empty-spawn">
@@ -477,20 +547,6 @@ export function Composer({ thread }: ComposerProps) {
                           {t('mentionEmptyNoAgentsDesc')}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn-sm btn-confirm"
-                        onClick={(e) => {
-                          const anchor = e.currentTarget;
-                          setMentionQuery(null);
-                          void spawnAndOpenAgentProfile(anchor, {
-                            originThreadId: thread.id,
-                            onSpawned: (created) => handleInsertMention(created.address),
-                          });
-                        }}
-                      >
-                        {t('mentionEmptySpawnBtn')}
-                      </button>
                     </div>
                   )}
                   {mentionMatches.map((id) => (
@@ -516,6 +572,33 @@ export function Composer({ thread }: ComposerProps) {
                       </span>
                     </button>
                   ))}
+                  <div
+                    className={`gl-mention-create-footer${
+                      mentionMatches.length > 0 ? ' has-sep' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      className="mention-option gl-mention-create-option"
+                      data-mention-action="create-agent"
+                      onClick={(e) => {
+                        const anchor = e.currentTarget;
+                        setMentionQuery(null);
+                        void spawnAndOpenAgentProfile(anchor, {
+                          originThreadId: thread.id,
+                          onSpawned: (created) => handleInsertMention(created.address),
+                        });
+                      }}
+                    >
+                      <span className="gl-mention-create-main">
+                        <span className="nt-mention-create-icon" aria-hidden="true">
+                          <Plus size={12} strokeWidth={2.2} />
+                        </span>
+                        <span>{t('mentionCreateAgent')}</span>
+                      </span>
+                      <span className="gl-mention-create-hint">{t('mentionCreateAgentHint')}</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -592,6 +675,44 @@ export function Composer({ thread }: ComposerProps) {
             </div>
           </div>
 
+          {confirmNoAgentSend && wokenAgents.length === 0 && (
+            <div className="gl-composer-no-agent-warn" role="alert">
+              <span className="gl-composer-no-agent-warn-copy">
+                <TriangleAlert size={14} aria-hidden="true" />
+                <span>{t('noAgentWakeWarning')}</span>
+              </span>
+              <div className="gl-composer-no-agent-warn-actions">
+                {skippedCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => restoreAllWakeTargets(thread.id)}
+                  >
+                    {t('restoreAllWake', { count: skippedCount })}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => {
+                    setConfirmNoAgentSend(false);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  {tc('cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-sm btn-confirm"
+                  data-confirm-no-agent-send="true"
+                  onClick={() => handleSubmit(true)}
+                >
+                  {t('sendAnyway')}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="gl-composer-submit-row">
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               {t('composerHintBefore')}
@@ -605,7 +726,7 @@ export function Composer({ thread }: ComposerProps) {
                 type="button"
                 className="btn-confirm"
                 disabled={!draft.trim()}
-                onClick={handleSubmit}
+                onClick={() => handleSubmit()}
               >
                 {t('sendMessage')}
               </button>

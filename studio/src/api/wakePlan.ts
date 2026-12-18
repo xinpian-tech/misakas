@@ -222,6 +222,11 @@ export function extractMentions(text: string, identities: Identity[]): string[] 
   return found;
 }
 
+export interface ComputeWakePlanOptions {
+  /** When true (replying to a specific post), wake all subscribed thread agents so they may reply or emit `[NO_REPLY]`. */
+  isReply?: boolean;
+}
+
 /**
  * Compute which agents and humans will be woken/notified by posting `draftText`.
  */
@@ -231,6 +236,7 @@ export function computeWakePlan(
   authorAddress: string,
   identities: Identity[],
   skippedMap?: Record<string, boolean>,
+  options?: ComputeWakePlanOptions,
 ): WakePlan {
   const byAddr = new Map<string, Identity>();
   for (const id of identities) {
@@ -271,6 +277,9 @@ export function computeWakePlan(
       if ((policy === 'auto' || policy === 'free') && !seenAgents.has(participant.address)) {
         seenAgents.add(participant.address);
         agents.push({ address: participant.address, reason: 'auto-subscribe', skipped });
+      } else if (options?.isReply && !seenAgents.has(participant.address)) {
+        seenAgents.add(participant.address);
+        agents.push({ address: participant.address, reason: 'thread-reply', skipped });
       }
     } else if (!seenHumans.has(participant.address)) {
       seenHumans.add(participant.address);

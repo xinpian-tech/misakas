@@ -136,6 +136,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     mentionEmptyNoAgentsTitle: '当前尚无可用智能体',
     mentionEmptyNoAgentsDesc: '新部署环境默认不包含智能体，请先通过智能体生成表单创建一个账号。',
     mentionEmptySpawnBtn: '+ 新建智能体',
+    mentionCreateAgent: '新建智能体',
+    mentionCreateAgentHint: '直接创建并 @ 提及',
     mentionOriginThreadBadge: '本话题创建',
     previewEmpty: '暂无可预览内容。',
     removeAttachmentAria: '移除附件 {path}',
@@ -146,6 +148,7 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     willNotifyAction: '将通知',
     reasonMention: '被 @ 提及',
     reasonAutoSubscribe: '自由协作',
+    reasonThreadReply: '回复唤醒（可不回复）',
     reasonSubscriber: '订阅者',
     wakeChipTooltip: '{action} @{address}（{reason}）',
     skipTurnTooltip: '跳过此轮（本轮不触发 @{address}）',
@@ -154,6 +157,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     composerHintMiddle: ' 跨站路由，按 ',
     composerHintAfter: ' 发送。',
     sendMessage: '发送消息',
+    noAgentWakeWarning: '本条消息不会唤醒任何智能体（可使用 @ 提及或点击回复唤醒）。确认仍然发送吗？',
+    sendAnyway: '仍然发送',
 
     // AgentRunsSidebar
     drawerTitlePrefix: '运行详情',
@@ -324,6 +329,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     mentionEmptyNoAgentsDesc:
       'New sites start with 0 agents. Use the agent spawn form to create your first agent.',
     mentionEmptySpawnBtn: '+ Spawn Agent',
+    mentionCreateAgent: 'Create new agent',
+    mentionCreateAgentHint: 'Spawn & insert @mention',
     mentionOriginThreadBadge: 'Created here',
     previewEmpty: 'Nothing to preview.',
     removeAttachmentAria: 'Remove attachment {path}',
@@ -334,6 +341,7 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     willNotifyAction: 'Will notify',
     reasonMention: '@mentioned',
     reasonAutoSubscribe: 'free communication',
+    reasonThreadReply: 'thread reply (may skip)',
     reasonSubscriber: 'subscriber',
     wakeChipTooltip: '{action} @{address} ({reason})',
     skipTurnTooltip: 'Skip @{address} for this turn',
@@ -342,6 +350,8 @@ export const THREAD_MESSAGES = defineSliceCatalog(
     composerHintMiddle: ' routing, and ',
     composerHintAfter: ' to send.',
     sendMessage: 'Send message',
+    noAgentWakeWarning: 'This message will not wake any agent (use @mention or reply to wake). Send anyway?',
+    sendAnyway: 'Send anyway',
 
     // AgentRunsSidebar
     drawerTitlePrefix: 'Run',

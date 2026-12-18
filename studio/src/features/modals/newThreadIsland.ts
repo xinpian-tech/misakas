@@ -1,3 +1,5 @@
+import type { WorkerResource } from '../../types/models';
+
 export const NT_LINE_HEIGHT = 22;
 export const NT_MIN_WIDTH = 300;
 export const NT_MIN_HEIGHT = 180;
@@ -150,4 +152,23 @@ export function buildOrderedMentionKeys(
   matchAddresses: string[],
 ): string[] {
   return placement === 'below' ? ['create', ...matchAddresses] : [...matchAddresses, 'create'];
+}
+
+/**
+ * Picks the default local worker resource for auto-spawning a thread's initial agent.
+ * Prefers online workers on `viewerSite` that `viewerAddress` is allowed to spawn from.
+ */
+export function pickDefaultThreadWorker(
+  workers: readonly WorkerResource[],
+  viewerSite: string,
+  viewerAddress: string,
+): WorkerResource | null {
+  if (!viewerSite) return null;
+  const localUsable = workers.filter(
+    (w) =>
+      w.site === viewerSite &&
+      (w.sharable || w.owners.length === 0 || w.owners.includes(viewerAddress)),
+  );
+  if (localUsable.length === 0) return null;
+  return localUsable.find((w) => w.status === 'online') ?? localUsable[0] ?? null;
 }

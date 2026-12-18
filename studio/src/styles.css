@@ -2316,9 +2316,51 @@ a.gl-att-chip.is-clickable:hover {
 }
 
 /* Composer */
+.gl-composer-timeline {
+  --rd-rail-w: 32px;
+  --rd-rail-gap: 8px;
+  --rd-indent: 40px;
+  margin-left: min(
+    calc(var(--composer-reply-depth, 0) * var(--rd-indent)),
+    max(0px, calc(100% - 280px))
+  );
+  transition: margin-left 0.14s ease;
+}
+.gl-composer-timeline .gl-composer-row {
+  grid-template-columns: var(--rd-rail-w) minmax(0, 1fr);
+  gap: var(--rd-rail-gap);
+}
 .gl-composer-row {
   margin-top: 16px;
   padding-top: 4px;
+}
+.gl-composer-no-agent-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--amber-border);
+  border-left: 3px solid var(--amber);
+  border-radius: 6px;
+  background: var(--amber-bg);
+  color: var(--text);
+  font-size: 12px;
+}
+.gl-composer-no-agent-warn-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--amber);
+  font-weight: 500;
+}
+.gl-composer-no-agent-warn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 .gl-editor-card {
   min-width: 0;
@@ -2932,6 +2974,36 @@ button.gl-wake-reset {
   font-size: 12.5px;
 }
 .mention-option:hover { background: var(--bg-active); }
+.gl-mention-create-footer {
+  position: sticky;
+  bottom: -4px;
+  background: var(--bg);
+  padding: 2px 0 4px;
+  margin-bottom: -4px;
+}
+.gl-mention-create-footer.has-sep {
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 4px;
+  padding-top: 4px;
+}
+.gl-mention-create-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--text);
+}
+.gl-mention-create-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.gl-mention-create-hint {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
 
 /* Right Sidebar + Studio Monaco Editor Split Pane */
 aside.gl-right {
@@ -8328,6 +8400,15 @@ button.gl-mobile-right-btn,
     --rd-elbow-y: 20px;
     --rd-elbow-reach: 2px;
     --rd-elbow-radius: 8px;
+  }
+  .gl-composer-timeline {
+    --rd-rail-w: 24px;
+    --rd-rail-gap: 6px;
+    --rd-indent: 24px;
+    margin-left: min(
+      calc(var(--composer-reply-depth, 0) * var(--rd-indent)),
+      max(0px, calc(100% - 220px))
+    );
   }
   .rd-rail-col img.gl-avatar.md {
     width: 24px;

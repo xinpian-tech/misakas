@@ -291,3 +291,46 @@ export function previousLevelSeqForFocus(
   if (ancestors.length <= step) return null;
   return ancestors[step - 1] ?? null;
 }
+
+/**
+ * Returns the focus root seq of the last page containing `maxSeq` (or null when already on page 1).
+ * Unlike `pageRootForSeq`, a post sitting exactly on a page boundary stays on the full page ending at it
+ * instead of opening a single-post trailing page.
+ */
+export function latestPageRootForThread(
+  parentBySeq: Map<number, number | null>,
+  maxSeq: number,
+  maxRelativeDepth: number,
+): number | null {
+  if (maxSeq <= 0 || !parentBySeq.has(maxSeq)) return null;
+  const step = Math.max(1, maxRelativeDepth);
+  const ancestors = ancestorSeqsOf(parentBySeq, maxSeq);
+  if (ancestors.length <= step) return null;
+  const chain = [...ancestors].reverse();
+  chain.push(maxSeq);
+  const pageIndex = Math.floor((ancestors.length - 1) / step) * step;
+  return pageIndex <= 0 ? null : (chain[pageIndex] ?? null);
+}
+
+/**
+ * Returns the 0-based relative indentation depth of `seq` within the current page rooted at `focusSeq`,
+ * clamped to `[0, maxRelativeDepth]`, or 0 when `seq` is null or outside the active page.
+ */
+export function relativeDepthInPage(
+  parentBySeq: Map<number, number | null>,
+  focusSeq: number | null,
+  seq: number | null,
+  maxRelativeDepth: number,
+): number {
+  if (seq === null || !parentBySeq.has(seq)) return 0;
+  const limit = Math.max(0, maxRelativeDepth);
+  if (focusSeq === null) {
+    return Math.min(ancestorSeqsOf(parentBySeq, seq).length, limit);
+  }
+  if (focusSeq === seq) {
+    return 0;
+  }
+  const idx = ancestorSeqsOf(parentBySeq, seq).indexOf(focusSeq);
+  if (idx === -1) return 0;
+  return Math.min(idx + 1, limit);
+}
