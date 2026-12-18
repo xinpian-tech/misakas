@@ -2120,13 +2120,18 @@ button.gl-spine-connector.is-connector-hover::before {
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
-  overflow: hidden;
+  /* Use clip instead of hidden so sticky `.gl-note-head` still anchors to `.gl-scroll`. */
+  overflow: clip;
 }
 .gl-note-card.is-mention { border-color: var(--blue-border); }
 .gl-note-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   padding: 8px 14px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
+  border-radius: 5px 5px 0 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
