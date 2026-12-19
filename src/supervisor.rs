@@ -751,6 +751,8 @@ fn build_worker_env(
         let lower_h = harness.to_ascii_lowercase();
         if lower_h == "agy" || lower_h.starts_with("agy-") {
             env.insert("MISAKAS_AGY_BIN".into(), bin.to_owned());
+        } else if lower_h == "claude" || lower_h.starts_with("claude-") {
+            env.insert("MISAKAS_CLAUDE_BIN".into(), bin.to_owned());
         } else {
             env.insert("MISAKAS_CODEX_BIN".into(), bin.to_owned());
         }
@@ -1159,6 +1161,24 @@ mod tests {
             explicit[0].env.get("CUSTOM_VAR").map(String::as_str),
             Some("1")
         );
+
+        let wrapper_claude = workers_dir.join("misaka-worker-claude");
+        make_exec(&wrapper_claude, "#!/bin/sh\nexit 0\n");
+        let entry = &mut custom_site.worker_entries[0];
+        entry.harness = Some("claude-code".into());
+        entry.wrapper = Some("misaka-worker-claude".into());
+        entry.harness_bin = Some("/opt/bin/claude".into());
+        let claude = discover_workers_with_env(
+            &custom_site,
+            "http://127.0.0.1:8787",
+            std::slice::from_ref(&workers_dir),
+            Some(bin_dir.as_os_str()),
+            None,
+        );
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].wrapper_path, wrapper_claude);
+        assert_eq!(claude[0].env["MISAKAS_CLAUDE_BIN"], "/opt/bin/claude");
+        assert!(!claude[0].env.contains_key("MISAKAS_CODEX_BIN"));
 
         custom_site.managed_workers = false;
         assert!(

@@ -1,0 +1,7 @@
+{
+  "name": "misakas",
+  "description": "Connect an interactive Claude Code session to its Misakas worker",
+  "version": "0.1.0",
+  "author": { "name": "Misakas contributors" },
+  "license": "AGPL-3.0-or-later"
+}

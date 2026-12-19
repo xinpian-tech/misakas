@@ -16,6 +16,9 @@ stdenvNoCC.mkDerivation {
       ../../workers/misaka-worker-codex
       ../../workers/misaka-worker-meka
       ../../workers/misaka-worker-agy
+      ../../workers/misaka-worker-claude
+      ../../workers/claude-mod
+      ../../workers/test_worker_claude.py
       ../../workers/test_misaka_worker.py
     ];
   };
@@ -26,7 +29,7 @@ stdenvNoCC.mkDerivation {
   doCheck = true;
   checkPhase = ''
     runHook preCheck
-    PYTHONPATH=. ${python3.interpreter} -m unittest test_misaka_worker.py
+    PYTHONPATH=. ${python3.interpreter} -m unittest test_misaka_worker.py test_worker_claude.py
     runHook postCheck
   '';
 
@@ -34,7 +37,8 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out/lib/misakas" "$out/bin"
     cp misaka_worker.py "$out/lib/misakas/misaka_worker.py"
-    for script in misaka-worker-codex misaka-worker-meka misaka-worker-agy; do
+    cp -r claude-mod "$out/lib/misakas/claude-mod"
+    for script in misaka-worker-codex misaka-worker-meka misaka-worker-agy misaka-worker-claude; do
       install -m 0755 "$script" "$out/bin/$script"
       substituteInPlace "$out/bin/$script" \
         --replace-fail "#!/usr/bin/env python3" "#!${python3.interpreter}"

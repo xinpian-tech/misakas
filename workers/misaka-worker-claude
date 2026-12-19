@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Misakas worker for interactive Claude Code on Linux."""
+
+import json
+import os
+import pty
+import queue
+import select
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import uuid
+from collections import deque
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+import misaka_worker as mw
+
+
+MOD = Path(mw.__file__).resolve().parent / "claude-mod"
+START_TIMEOUT = 30
+POLL_TIMEOUT = 15
+CANCEL_TIMEOUT = 3
+
+# ProcessSpawner has already called setsid(). Acquire the controlling terminal
+# after exec, outside Python's multithreaded preexec_fn.
+TAKE_TTY = """
+import fcntl, os, sys, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+
+
+class ModHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Never log request data, prompts or answers.
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.path != "/bridge" or not 0 < length <= 1024 * 1024:
+                raise ValueError()
+            event = json.loads(self.rfile.read(length))
+            if not isinstance(event, dict) or not isinstance(event.get("kind"), str):
+                raise ValueError()
+            command = self.server.exchange(event)
+        except (ValueError, queue.Full):
+            self.send_error(400)
+            return
+        data = json.dumps(command, ensure_ascii=False).encode() if command else b""
+        self.send_response(200 if data else 204)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+
+class Bridge(socketserver.UnixStreamServer):
+    """A single-use command slot per child. Never replay an ambiguous delivery."""
+
+    def __init__(self, path):
+        self.events = queue.Queue(maxsize=256)
+        self.lock = threading.Lock()
+        self.pending = None
+        self.peer = None
+        self.last_poll = time.monotonic()
+        self.last_busy = self.last_poll
+        super().__init__(str(path), ModHandler)
+        os.chmod(path, 0o600)
+
+    def verify_request(self, request, address):
+        # bubblewrap can be the group leader. Pin the actual Mod peer so
+        # commands launched by Claude cannot read prompts or forge events.
+        request.settimeout(2)
+        cred = request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        pid, _, _ = struct.unpack("3i", cred)
+        if self.peer is None:
+            try:
+                if os.getpgid(pid) != self.pgid:
+                    return False
+            except ProcessLookupError:
+                return False
+            self.peer = pid
+        return pid == self.peer
+
+    def handle_error(self, request, address):
+        # A disconnected peer is handled by the attempt's watchdog.
+        pass
+
+    def offer(self, command):
+        with self.lock:
+            if self.pending and command["kind"] != "cancel":
+                raise RuntimeError("Claude Mod command still pending")
+            self.pending = command
+
+    def retract_run(self):
+        with self.lock:
+            if self.pending and self.pending["kind"] == "run":
+                self.pending = None
+                return True
+            return False
+
+    def exchange(self, event):
+        if event["kind"] != "poll":
+            self.events.put_nowait(event)
+            return
+        with self.lock:
+            self.last_poll = time.monotonic()
+            if event.get("turn") and event.get("state") == "busy":
+                self.last_busy = self.last_poll
+            cmd = self.pending
+            if not cmd or cmd["session"] != event.get("session"):
+                return
+            if cmd["kind"] == "run":
+                if not event.get("ready"):
+                    return
+            elif (cmd["ticket"], cmd["turn"]) != (event.get("ticket"), event.get("turn")):
+                return
+            self.pending = None
+            return cmd
+
+
+def claude_command(ctx, binary, socket_dir):
+    tools = ["Read", "Glob", "Grep"]
+    if ctx.effective_permission in ("workspace-write", "full-access"):
+        tools += ["Edit", "Write", "NotebookEdit"]
+        if ctx.config.bwrap_bin or ctx.effective_permission == "full-access":
+            tools.append("Bash")
+    argv = [
+        binary, "--no-chrome", "--strict-mcp-config", "--restricted",
+        "--permission-mode", "dontAsk", "--tools", ",".join(tools),
+        "--allowedTools", ",".join(tools), "--plugin-dir", str(MOD),
+    ]
+    sid = ctx.bound_session_id()
+    if sid:
+        if str(uuid.UUID(sid)) != sid:
+            raise ValueError("Invalid Claude session ID")
+        argv += ["--resume", sid]
+    if ctx.model_hint():
+        argv.append("--model=" + ctx.model_hint())
+    if ctx.reasoning_effort_hint():
+        argv.append("--effort=" + ctx.reasoning_effort_hint())
+    wrapped = ctx.build_sandboxed_command(argv)
+    if ctx.config.bwrap_bin:
+        # Restricted tiers have a private /tmp. Re-expose just this bridge
+        # and the bundled Mod after the shared worker's filesystem masks.
+        index = wrapped.index("--chdir")
+        wrapped[index:index] = [
+            "--ro-bind", str(socket_dir), str(socket_dir),
+            "--ro-bind", str(MOD), str(MOD),
+        ]
+    return wrapped
+
+
+class ClaudeSession:
+    def __init__(self, ctx, binary):
+        self.session = ""
+        self.resume_missing = False
+        with ExitStack() as resources:
+            directory = resources.enter_context(tempfile.TemporaryDirectory(dir="/tmp", prefix="misaka-cc-"))
+            path = Path(directory) / "mod.sock"
+            self.bridge = resources.enter_context(Bridge(path))
+            command = claude_command(ctx, binary, directory)
+            env = ctx.scrubbed_env()
+            env.update(TERM="xterm-256color", MISAKAS_PTY_SOCKET=str(path))
+            master, slave = pty.openpty()
+            resources.callback(os.close, master)
+            try:
+                termios.tcsetwinsize(slave, (38, 130))
+                self.proc = ctx.spawner.spawn(
+                    [sys.executable, "-I", "-c", TAKE_TTY, *command],
+                    cwd=ctx.working_dir, env=env, stdin=slave, stdout=slave, stderr=slave,
+                )
+            finally:
+                os.close(slave)
+            self.bridge.pgid = self.proc.pid
+            self.reader = threading.Thread(
+                target=self._drain, args=(master, ctx.bound_session_id()), daemon=True,
+            )
+            server = threading.Thread(target=self.bridge.serve_forever, args=(0.05,), daemon=True)
+            resources.callback(self._stop)
+            self.reader.start()
+            server.start()
+            resources.callback(self.bridge.shutdown)
+            self.resources = resources.pop_all()
+
+    def _stop(self):
+        mw.terminate_process_group(self.proc)
+        if self.reader.is_alive():
+            self.reader.join(timeout=1)
+
+    def _drain(self, master, resume_id):
+        # Only recognize the exact CLI diagnostic for a failed --resume.
+        # Discard the screen. All turn data arrives via the Mod.
+        diagnostic = f"No conversation found with session ID: {resume_id}".encode()
+        tail = b""
+        try:
+            while True:
+                if not select.select([master], [], [], 0.2)[0]:
+                    if self.proc.poll() is not None:
+                        return
+                    continue
+                data = os.read(master, 65536)
+                if not data:
+                    return
+                if resume_id and not self.session:
+                    if diagnostic in tail + data:
+                        self.resume_missing = True
+                    tail = (tail + data)[-len(diagnostic):]
+        except OSError:
+            return
+
+    def is_alive(self):
+        return self.proc.poll() is None and time.monotonic() - self.bridge.last_poll < POLL_TIMEOUT
+
+    def close(self):
+        self.resources.close()
+
+
+def drive(ctx, child, aborted):
+    bridge = child.bridge
+    sid = ctx.bound_session_id()
+    ticket = uuid.uuid4().hex
+    turn = None
+    steers = deque()
+    awaiting_ack = False
+    cancelling = False
+    deadline = time.monotonic() + START_TIMEOUT
+
+    def submit():
+        prompt = ctx.build_prompt()
+        if not aborted.is_set():
+            ctx.bind_session(child.session)
+            bridge.offer(dict(kind="run", session=child.session, ticket=ticket, prompt=prompt))
+
+    def send_control(kind, **fields):
+        bridge.offer(dict(kind=kind, session=child.session, ticket=ticket, turn=turn, **fields))
+
+    if child.session:
+        submit()
+    while not aborted.is_set():
+        control = ctx.poll_control()
+        if control and not cancelling:
+            if control.kind == "cancel":
+                if not child.session or bridge.retract_run():
+                    break
+                # The model request can precede the asynchronous turn.start.
+                # Only abort the native turn that matches our ticket.
+                cancelling = True
+                deadline = time.monotonic() + CANCEL_TIMEOUT
+                if turn:
+                    send_control("cancel")
+            elif control.kind == "steer":
+                steers.append(control)
+        if turn and steers and not awaiting_ack and not cancelling:
+            send_control("steer", seq=steers[0].steer_seq, text=steers[0].instruction)
+            awaiting_ack = True
+
+        if child.proc.poll() is not None:
+            if cancelling:
+                break
+            if sid and not child.session and child.proc.returncode != 0:
+                child.reader.join(timeout=1)
+                if child.resume_missing:
+                    return mw.TurnResult("session_lost", summary="Claude session not found")
+            raise RuntimeError("Claude Code exited before completing the turn")
+        if time.monotonic() >= deadline:
+            if cancelling:
+                break
+            raise RuntimeError("Claude Mod startup timed out. Check login, workspace trust and Mod support.")
+        if turn and not cancelling and time.monotonic() - bridge.last_busy > POLL_TIMEOUT:
+            raise RuntimeError("Claude Mod lost the active turn or is waiting for user input")
+
+        try:
+            event = bridge.events.get(timeout=0.05)
+        except queue.Empty:
+            continue
+        kind = event["kind"]
+        if not child.session:
+            native = event.get("session")
+            if (kind != "hello" or event.get("interactive") is not True or not isinstance(native, str)
+                    or str(uuid.UUID(native)) != native or (sid and native != sid)):
+                raise RuntimeError("Expected matching interactive Claude session")
+            child.session = native
+            submit()
+            continue
+        if event.get("session") != child.session or event.get("ticket") != ticket:
+            raise RuntimeError("Unexpected Claude session or prompt")
+        if kind == "failure":
+            raise RuntimeError("Claude Mod rejected the delivery")
+        if kind == "start" and not turn and event.get("turn"):
+            turn = event["turn"]
+            bridge.last_busy = time.monotonic()
+            if cancelling:
+                send_control("cancel")
+            else:
+                deadline = float("inf")
+            continue
+        if not turn or event.get("turn") != turn:
+            raise RuntimeError("Unexpected Claude turn")
+        if kind == "tool":
+            ctx.emit_status_event(mw.make_status_event(event["id"], "tool", event["status"], event["name"]))
+        elif kind == "ack" and awaiting_ack and event.get("seq") == steers[0].steer_seq:
+            ctx.ack_steer(steers.popleft().steer_seq)
+            awaiting_ack = False
+        elif kind == "end":
+            if cancelling or event.get("reason") == "aborted":
+                break
+            if steers:
+                raise RuntimeError("Claude ended before confirming a steer")
+            if event.get("reason") != "answer" or not isinstance(event.get("answer"), str):
+                raise RuntimeError("Claude ended without a normal answer")
+            return mw.TurnResult("completed", event["answer"], harness_binding=ctx.make_binding(child.session))
+        else:
+            raise RuntimeError("Unexpected Claude Mod event")
+    return mw.TurnResult("cancelled", summary="Interrupted", harness_binding=ctx.make_binding())
+
+
+class ClaudeWorkerAdapter:
+    harness_name = "claude-code"
+    supports_steer = True
+    supports_per_attempt_abort = True
+
+    def __init__(self, binary):
+        self.binary = shutil.which(binary)
+        if self.binary:
+            self.binary = os.path.abspath(self.binary)
+        self.lock = threading.Lock()
+        self.active = set()
+
+    def check_launch_preflight(self):
+        if not self.binary:
+            raise mw.WorkerPreflightError("Claude Code binary not found. Check MISAKAS_CLAUDE_BIN.")
+        if not (MOD / "hooks" / "register.js").is_file():
+            raise mw.WorkerPreflightError("Bundled Claude Mod is missing")
+        try:
+            status = subprocess.run(
+                [self.binary, "auth", "status", "--json"], env=mw.scrub_child_environment(),
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+            )
+            info = json.loads(status.stdout) if status.returncode == 0 else {}
+            if not isinstance(info, dict) or info.get("loggedIn") is not True:
+                raise mw.WorkerPreflightError("Log in to Claude Code under the worker account")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise mw.WorkerPreflightError("Cannot check Claude Code login. Check MISAKAS_CLAUDE_BIN.") from exc
+
+    def abort_execution(self):
+        with self.lock:
+            for aborted in self.active:
+                aborted.set()
+
+    def execute_turn(self, ctx):
+        aborted = threading.Event()
+        with self.lock:
+            self.active.add(aborted)
+        ctx.set_abort_handler(aborted.set)
+        child = None
+        outcome = "failed"
+        try:
+            if not ctx.enter_running() or aborted.is_set():
+                return mw.TurnResult("cancelled")
+            pool = ctx.warm_pool
+            key = (ctx.effective_permission, ctx.working_dir, ctx.model_hint(), ctx.reasoning_effort_hint())
+            if pool is None:
+                child = ClaudeSession(ctx, self.binary)
+            else:
+                child = pool.acquire(
+                    ctx.parsed_address, ctx.bound_session_id(), *key, lambda *_: ClaudeSession(ctx, self.binary),
+                )
+            result = drive(ctx, child, aborted)
+            outcome = result.state
+            return result
+        finally:
+            ctx.set_abort_handler(None)
+            with self.lock:
+                self.active.remove(aborted)
+            if child is not None:
+                if pool is None:
+                    child.close()
+                else:
+                    pool.release(
+                        pool.make_key(ctx.parsed_address, child.session, *key),
+                        child, outcome, cancelled_or_aborted=aborted.is_set(),
+                    )
+
+
+def main():
+    profile = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    cfg = mw.load_worker_config("claude-code", default_harness_state_dirs=[os.path.expanduser(profile)])
+    settings = (cfg.file_cfg.get("worker") or {}).get("claude") or {}
+    adapter = ClaudeWorkerAdapter(os.environ.get("MISAKAS_CLAUDE_BIN") or settings.get("binary") or "claude")
+    mw.run_launch_preflight(adapter, harness_name=cfg.harness_name)
+    mw.run_forever(cfg, mw.WorkerClient(cfg.server_url, cfg.token), adapter)
+
+
+if __name__ == "__main__":
+    main()

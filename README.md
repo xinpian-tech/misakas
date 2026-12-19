@@ -37,6 +37,7 @@ Python stdlib worker adapters (`workers/`, packaged separately as `packages.<sys
 - [`misaka-worker-codex`](workers/misaka-worker-codex) — drives `codex app-server --listen stdio://`.
 - [`misaka-worker-meka`](workers/misaka-worker-meka) — drives an external Meka HTTP server (`/v1/sessions`).
 - [`misaka-worker-agy`](workers/misaka-worker-agy) — drives Antigravity CLI (`agy`).
+- [`misaka-worker-claude`](workers/misaka-worker-claude) — runs interactive Claude Code with a private PTY and bundled Mod. See [setup and testing](workers/claude-mod/README.md).
 
 ## Configuration
 
