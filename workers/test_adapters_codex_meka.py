@@ -213,6 +213,10 @@ for line in sys.stdin:
             send({"id": rpc_id, "error": {"code": -32001, "message": f"Thread not found: {tid}"}})
         elif mode == "resume_perm_error":
             send({"id": rpc_id, "error": {"code": -32000, "message": "Permission denied opening thread"}})
+        elif mode == "reject_exclude_turns" and "excludeTurns" in params:
+            send({"id": rpc_id, "error": {"code": -32602, "message": "unknown field `excludeTurns`"}})
+        elif mode in ("large_resume", "reject_exclude_turns"):
+            send({"id": rpc_id, "result": {"thread": {"id": tid, "historyBlob": "H" * (400 * 1024)}}})
         else:
             send({"id": rpc_id, "result": {"thread": {"id": tid}}})
     elif method == "turn/start":
@@ -469,6 +473,69 @@ class TestCodexAdapter(unittest.TestCase):
                 ):
                     mw.execute_claimed_attempt(cfg, client, claimed_err, adapter, warm_pool=pool)
                 self.assertEqual(server.checkpoints[-1]["state"], "failed")
+            finally:
+                pool.close()
+                server.stop()
+
+    def test_codex_resume_exclude_turns_large_rpc_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fake_bin = self._make_fake_codex(tmp_path)
+            log_path = tmp_path / "codex-events.jsonl"
+            server = _RecordingSiteServer().start()
+            pool = mw.WarmSessionPool(max_warm_sessions=4, session_idle_ttl_secs=60, start_reaper=False)
+            try:
+                cfg = mw.WorkerConfig(
+                    harness_name="codex",
+                    worker_id="w-codex",
+                    server_url=server.base_url,
+                    workspaces_dir=f"{tmp}/ws",
+                )
+                client = mw.WorkerClient(server.base_url)
+                adapter = codex_mod.CodexWorkerAdapter(cfg, str(fake_bin))
+
+                # 1. `thread/resume` sends `excludeTurns: True` and parses >256 KiB responses
+                # while keeping persisted `raw_frames` capped at MAX_FRAME_LINE_BYTES.
+                claimed_large = _sample_claimed_turn(
+                    attempt_id="att-large-resume",
+                    session_id="thr-large",
+                )
+                with unittest.mock.patch.dict(
+                    os.environ,
+                    {"FAKE_CODEX_LOG": str(log_path), "FAKE_CODEX_MODE": "large_resume"},
+                ):
+                    mw.execute_claimed_attempt(cfg, client, claimed_large, adapter, warm_pool=pool)
+                self.assertEqual(server.checkpoints[-1]["state"], "completed")
+                events = self._read_log(log_path)
+                resume_evs = [e for e in events if e["method"] == "thread/resume"]
+                self.assertEqual(len(resume_evs), 1)
+                self.assertIs(resume_evs[0]["params"].get("excludeTurns"), True)
+                all_frames = [
+                    f for cp in server.checkpoints for f in (cp.get("raw_frames") or [])
+                ]
+                self.assertTrue(all_frames)
+                for frame in all_frames:
+                    self.assertLessEqual(len(frame.encode("utf-8")), mw.MAX_FRAME_LINE_BYTES)
+
+                # 2. Older codex app-server rejecting `excludeTurns` with -32602 falls back cleanly
+                # and still parses the >256 KiB full-history resume response.
+                server.checkpoints.clear()
+                log_path.unlink(missing_ok=True)
+                claimed_fallback = _sample_claimed_turn(
+                    attempt_id="att-fallback-resume",
+                    session_id="thr-legacy-large",
+                )
+                with unittest.mock.patch.dict(
+                    os.environ,
+                    {"FAKE_CODEX_LOG": str(log_path), "FAKE_CODEX_MODE": "reject_exclude_turns"},
+                ):
+                    mw.execute_claimed_attempt(cfg, client, claimed_fallback, adapter, warm_pool=pool)
+                self.assertEqual(server.checkpoints[-1]["state"], "completed")
+                fb_events = self._read_log(log_path)
+                fb_resumes = [e for e in fb_events if e["method"] == "thread/resume"]
+                self.assertEqual(len(fb_resumes), 2)
+                self.assertIs(fb_resumes[0]["params"].get("excludeTurns"), True)
+                self.assertNotIn("excludeTurns", fb_resumes[1]["params"])
             finally:
                 pool.close()
                 server.stop()

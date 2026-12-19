@@ -30,6 +30,9 @@ from misaka_worker import (
 
 
 VALID_AGY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+# Allow large NDJSON events (e.g. big final response / tool output) to parse cleanly;
+# `ctx.emit_frames()` still caps persisted `raw_frames` at `MAX_FRAME_LINE_BYTES` (256 KiB).
+MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024
 
 _SESSION_LOST_MARKERS = (
     "unknown conversation",
@@ -684,6 +687,7 @@ class AgyWorkerAdapter:
                 proc,
                 on_stdout_line=_on_stdout_line,
                 on_stderr_line=_on_stderr_line,
+                max_stdout_line_bytes=MAX_NDJSON_LINE_BYTES,
             )
 
             _deliver_stdin_best_effort(proc, prompt)

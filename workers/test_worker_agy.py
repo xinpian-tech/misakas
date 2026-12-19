@@ -913,6 +913,37 @@ print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response
         ]
         self.assertTrue(any(ev.get("label") == "run_command" and ev.get("status") == "done" for ev in all_status))
 
+    def test_large_ndjson_result_line_parses_while_raw_frames_stay_capped(self) -> None:
+        cfg = self._make_cfg()
+        fake_agy_large = _write_fake_agy(
+            self.root / "fake-agy-large",
+            """
+import json, sys
+_ = sys.stdin.read()
+print(json.dumps({"event": "init", "conversation_id": "sid-large-1"}), flush=True)
+big_text = "A" * (300 * 1024) + "TAIL-MARKER"
+print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response": big_text}}), flush=True)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_large))
+        res = mw.execute_claimed_attempt(
+            cfg,
+            mw.WorkerClient(self.server.url),
+            _sample_claimed_turn(attempt_id="a-large-1"),
+            adapter,
+            spawner=self.spawner,
+            tick_interval_secs=0.02,
+        )
+        assert res is not None
+        self.assertEqual(res["state"], "completed")
+        self.assertTrue(self.server.checkpoints[-1]["final_text"].endswith("TAIL-MARKER"))
+        all_frames = [
+            f for cp in self.server.checkpoints for f in (cp.get("raw_frames") or [])
+        ]
+        self.assertTrue(all_frames)
+        for frame in all_frames:
+            self.assertLessEqual(len(frame.encode("utf-8")), mw.MAX_FRAME_LINE_BYTES)
+
 
 if __name__ == "__main__":
     unittest.main()

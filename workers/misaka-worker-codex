@@ -40,8 +40,12 @@ from misaka_worker import (
 )
 
 
-HANDSHAKE_TIMEOUT_SECS = 30.0
+HANDSHAKE_TIMEOUT_SECS = 20.0
 CANCEL_GRACE_SECS = 2.0
+# Keep JSON-RPC stdout parsing cap well above `MAX_FRAME_LINE_BYTES` (256 KiB)
+# so large `thread/resume` or tool-output RPC frames parse cleanly; `ctx.emit_frames()`
+# still truncates persisted `raw_frames` to `MAX_FRAME_LINE_BYTES`.
+MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
 
 _MISSING_SESSION_PHRASES = (
     "not found",
@@ -233,6 +237,7 @@ class CodexAppServerProcess:
             proc,
             on_stdout_line=self._on_stdout_line,
             on_stderr_line=self._on_stderr_line,
+            max_stdout_line_bytes=MAX_RPC_LINE_BYTES,
         )
 
     def next_rpc_id(self) -> int:
@@ -260,6 +265,12 @@ class CodexAppServerProcess:
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError:
+            if len(line.encode("utf-8")) >= MAX_RPC_LINE_BYTES:
+                self.msg_queue.put(
+                    RuntimeError(
+                        f"Codex app-server JSON-RPC line exceeded {MAX_RPC_LINE_BYTES} bytes and was truncated"
+                    )
+                )
             return
         if isinstance(parsed, dict):
             self.msg_queue.put(parsed)
@@ -581,10 +592,19 @@ class CodexWorkerAdapter:
                     thread_id = bound_sid
                 else:
                     try:
-                        res = child.rpc(
-                            "thread/resume",
-                            {**thread_opts, "threadId": bound_sid},
-                        )
+                        try:
+                            res = child.rpc(
+                                "thread/resume",
+                                {**thread_opts, "threadId": bound_sid, "excludeTurns": True},
+                            )
+                        except CodexRpcError as err:
+                            if err.code == -32602 or "excludeturns" in str(err).lower():
+                                res = child.rpc(
+                                    "thread/resume",
+                                    {**thread_opts, "threadId": bound_sid},
+                                )
+                            else:
+                                raise
                     except CodexRpcError as err:
                         cancelled_or_aborted = True
                         if is_missing_session_error(err):
