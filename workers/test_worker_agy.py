@@ -913,6 +913,65 @@ print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response
         ]
         self.assertTrue(any(ev.get("label") == "run_command" and ev.get("status") == "done" for ev in all_status))
 
+    def test_agent_response_deltas_accumulate_and_survive_done_newline(self) -> None:
+        # Thinking-only DONE step with usage -> translated to thinking step with token detail.
+        ev_think = agy_mod._translate_agy_step_update(
+            {
+                "step_index": 10,
+                "state": "DONE",
+                "step_type": "agent_response",
+                "duration_seconds": 4.2,
+                "usage": {"thinking_tokens": 252, "output_tokens": 390},
+            }
+        )
+        assert ev_think is not None
+        self.assertEqual(ev_think["kind"], "thought")
+        self.assertEqual(ev_think["label"], "thinking")
+        self.assertIn("252 thinking", ev_think["detail"])
+
+        cfg = self._make_cfg()
+        fake_agy_stream = _write_fake_agy(
+            self.root / "fake-agy-stream",
+            """
+import json, sys, time
+_ = sys.stdin.read()
+print(json.dumps({"event": "init", "conversation_id": "sid-resp-1"}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "duration_seconds": 1.5, "usage": {"thinking_tokens": 120, "output_tokens": 200}}}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Hello "}}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "AGY world!"}}), flush=True)
+time.sleep(0.05)
+print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "\\n", "duration_seconds": 0.4, "usage": {"output_tokens": 12}}}), flush=True)
+print(json.dumps({"event": "result", "result": {"status": "COMPLETED", "response": "Hello AGY world!\\n"}}), flush=True)
+""",
+        )
+        adapter = agy_mod.AgyWorkerAdapter(cfg, str(fake_agy_stream))
+        res = mw.execute_claimed_attempt(
+            cfg,
+            mw.WorkerClient(self.server.url),
+            _sample_claimed_turn(attempt_id="a-resp-1"),
+            adapter,
+            spawner=self.spawner,
+            tick_interval_secs=0.02,
+        )
+        assert res is not None
+        self.assertEqual(res["state"], "completed")
+        all_status = [
+            ev
+            for cp in self.server.checkpoints
+            for ev in (cp.get("status_events") or [])
+        ]
+        step2_done = [
+            ev for ev in all_status if ev.get("id") == "agy-step-2" and ev.get("status") == "done"
+        ]
+        self.assertTrue(step2_done)
+        self.assertEqual(step2_done[-1]["kind"], "response")
+        self.assertEqual(step2_done[-1]["label"], "responding")
+        self.assertEqual(step2_done[-1]["detail"], "Hello AGY world!")
+        step1_done = [ev for ev in all_status if ev.get("id") == "agy-step-1"]
+        self.assertTrue(step1_done)
+        self.assertEqual(step1_done[-1]["kind"], "thought")
+        self.assertIn("120 thinking", step1_done[-1]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1625,6 +1625,8 @@ class AttemptCheckpointer:
             if ev_id:
                 for idx, cur in enumerate(self.pending_status_events):
                     if cur.get("id") == ev_id:
+                        if not norm["detail"] and cur.get("detail"):
+                            norm["detail"] = cur["detail"]
                         self.pending_status_events[idx] = norm
                         if self.phase == "running":
                             self._wake_event.set()

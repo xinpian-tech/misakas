@@ -213,6 +213,9 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
         (typeof su.thought === 'string' && su.thought) ||
         (typeof su.response === 'string' && su.response) ||
         (typeof su.text === 'string' && su.text) ||
+        (typeof su.thought_delta === 'string' && su.thought_delta) ||
+        (typeof su.text_delta === 'string' && su.text_delta) ||
+        (typeof su.delta === 'string' && su.delta) ||
         '';
       return {
         type: 'harness/thought',
@@ -227,6 +230,8 @@ export function parseHarnessFrame(frame: ThreadRunFrame): ParsedHarnessFrame {
       const resp =
         (typeof su.response === 'string' && su.response) ||
         (typeof su.text === 'string' && su.text) ||
+        (typeof su.text_delta === 'string' && su.text_delta) ||
+        (typeof su.delta === 'string' && su.delta) ||
         '';
       const usageObj =
         su.usage && typeof su.usage === 'object'

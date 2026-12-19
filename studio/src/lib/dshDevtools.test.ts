@@ -131,6 +131,21 @@ describe('dshDevtools models', () => {
     expect(codexDelta.type).toBe('harness/delta');
     expect(codexDelta.summary).toContain('checking build');
 
+    const agyRespDelta = parseHarnessFrame({
+      frameSeq: 4,
+      rawJson: JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 9,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'streaming agy response',
+        },
+      }),
+    });
+    expect(agyRespDelta.type).toBe('harness/response');
+    expect(agyRespDelta.summary).toContain('streaming agy response');
+
     const traceThread = {
       ...thread,
       items: [

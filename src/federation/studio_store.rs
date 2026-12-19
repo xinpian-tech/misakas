@@ -829,7 +829,9 @@ pub(crate) fn merge_status_events(
             slot.kind = norm.kind;
             slot.status = norm.status;
             slot.label = norm.label;
-            slot.detail = norm.detail;
+            if !norm.detail.is_empty() {
+                slot.detail = norm.detail;
+            }
             if !raw.time.trim().is_empty() || slot.time.trim().is_empty() {
                 slot.time = norm.time;
             }
@@ -11071,7 +11073,7 @@ mod tests {
             Some("thinking: Checking diff")
         );
 
-        // Upsert step-1 from running -> done with duration_ms, keeping original time if incoming is empty.
+        // Upsert step-1 from running -> done with empty detail preserves existing detail and original time.
         merge_status_events(
             &mut events,
             &[WorkerStatusEvent {
@@ -11079,7 +11081,7 @@ mod tests {
                 kind: "tool".into(),
                 status: Some("done".into()),
                 label: "run_command".into(),
-                detail: "git status --short".into(),
+                detail: "".into(),
                 time: "".into(),
                 duration_ms: Some(340),
             }],
@@ -11087,6 +11089,7 @@ mod tests {
         );
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].status.as_deref(), Some("done"));
+        assert_eq!(events[0].detail, "git status --short");
         assert_eq!(events[0].duration_ms, Some(340));
         assert_eq!(events[0].time, "2026-12-17T12:00:00Z");
 
